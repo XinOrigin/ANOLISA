@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   EvaluationNotReadyError,
@@ -16,6 +16,49 @@ interface EvaluationPanelProps {
   onResult?: (result: EvaluationResult) => void;
 }
 
+interface EvaluationPanelState {
+  conversationId: string;
+  syncedInitialResult: EvaluationResult | null;
+  result: EvaluationResult | null;
+  expanded: boolean;
+  loading: boolean;
+  pendingCount: number | null;
+  error: string | null;
+}
+
+function createPanelState(
+  conversationId: string,
+  initialResult: EvaluationResult | null,
+): EvaluationPanelState {
+  return {
+    conversationId,
+    syncedInitialResult: initialResult,
+    result: initialResult,
+    expanded: false,
+    loading: false,
+    pendingCount: null,
+    error: null,
+  };
+}
+
+function resolvePanelState(
+  state: EvaluationPanelState,
+  conversationId: string,
+  initialResult: EvaluationResult | null,
+): EvaluationPanelState {
+  if (state.conversationId !== conversationId) {
+    return createPanelState(conversationId, initialResult);
+  }
+  if (state.syncedInitialResult !== initialResult) {
+    return {
+      ...state,
+      syncedInitialResult: initialResult,
+      result: initialResult,
+    };
+  }
+  return state;
+}
+
 export const EvaluationPanel: React.FC<EvaluationPanelProps> = ({
   conversationId,
   initialResult,
@@ -23,32 +66,101 @@ export const EvaluationPanel: React.FC<EvaluationPanelProps> = ({
 }) => {
   const navigate = useNavigate();
   const { t } = useI18n();
-  const [result, setResult] = useState<EvaluationResult | null>(initialResult);
-  const [expanded, setExpanded] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [pendingCount, setPendingCount] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [panelState, setPanelState] = useState<EvaluationPanelState>(() =>
+    createPanelState(conversationId, initialResult),
+  );
+  const { result, expanded, loading, pendingCount, error } = resolvePanelState(
+    panelState,
+    conversationId,
+    initialResult,
+  );
+
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const activeConversationIdRef = useRef(conversationId);
 
   useEffect(() => {
-    setResult(initialResult);
-  }, [initialResult]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeConversationIdRef.current = conversationId;
+    return () => {
+      requestIdRef.current += 1;
+    };
+  }, [conversationId]);
+
+  useEffect(() => {
+    setPanelState((prev) => resolvePanelState(prev, conversationId, initialResult));
+  }, [conversationId, initialResult]);
 
   const runEvaluation = async (force: boolean) => {
-    setLoading(true);
-    setError(null);
+    const targetConversationId = conversationId;
+    const targetInitialResult = initialResult;
+    const requestId = ++requestIdRef.current;
+    const isStale = () =>
+      !mountedRef.current ||
+      requestIdRef.current !== requestId ||
+      activeConversationIdRef.current !== targetConversationId;
+
+    setPanelState((prev) => ({
+      ...resolvePanelState(prev, targetConversationId, targetInitialResult),
+      loading: true,
+      error: null,
+    }));
     try {
-      const response = await evaluateConversation(conversationId, force);
-      setResult(response.result);
-      setPendingCount(null);
+      const response = await evaluateConversation(targetConversationId, force);
+      if (isStale()) return;
+      setPanelState((prev) =>
+        prev.conversationId !== targetConversationId
+          ? prev
+          : {
+              ...prev,
+              result: response.result,
+              pendingCount: null,
+              error: null,
+            },
+      );
       onResult?.(response.result);
     } catch (err) {
+      if (isStale()) return;
       if (err instanceof EvaluationNotReadyError) {
-        setPendingCount(err.pendingCallCount);
+        setPanelState((prev) =>
+          prev.conversationId !== targetConversationId
+            ? prev
+            : {
+                ...prev,
+                pendingCount: err.pendingCallCount,
+                error: null,
+              },
+        );
       } else {
-        setError(err instanceof Error ? err.message : t('comp.eval.evaluationFailed'));
+        const message = err instanceof Error ? err.message : t('comp.eval.evaluationFailed');
+        setPanelState((prev) =>
+          prev.conversationId !== targetConversationId
+            ? prev
+            : {
+                ...prev,
+                pendingCount: null,
+                error: message,
+              },
+        );
       }
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setPanelState((prev) =>
+          prev.conversationId !== targetConversationId
+            ? prev
+            : {
+                ...prev,
+                loading: false,
+              },
+        );
+      }
     }
   };
 
@@ -133,7 +245,12 @@ export const EvaluationPanel: React.FC<EvaluationPanelProps> = ({
       {result && (
         <div className="mt-3">
           <button
-            onClick={() => setExpanded((value) => !value)}
+            onClick={() =>
+              setPanelState((prev) => {
+                const base = resolvePanelState(prev, conversationId, initialResult);
+                return { ...base, expanded: !base.expanded };
+              })
+            }
             className="text-xs font-medium text-blue-700 hover:text-blue-900"
           >
             {expanded ? t('comp.eval.collapseDetails') : t('comp.eval.viewDetails')}

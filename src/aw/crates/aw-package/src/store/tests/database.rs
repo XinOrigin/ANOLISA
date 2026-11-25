@@ -34,7 +34,18 @@ impl Fixture {
     fn new() -> Self {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/package-database");
         fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        Self::in_dir(target.canonicalize().unwrap())
+    }
+
+    fn in_tmp() -> Self {
+        Self::in_dir(Path::new("/tmp").canonicalize().unwrap())
+    }
+
+    fn in_dir(base: PathBuf) -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("aw-doc-")
+            .tempdir_in(base)
+            .unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let paths = DatabasePaths::user(Some(directory.path()), None).unwrap();
         let prefix = directory.path().join("install");
@@ -268,6 +279,44 @@ fn doctor_never_follows_payload_symlinks_or_blocks_on_a_fifo() {
         .issues
         .iter()
         .any(|issue| issue.code == DoctorIssueCode::Nonregular));
+}
+
+#[test]
+fn doctor_reports_unix_socket_payload_as_nonregular() {
+    use std::os::unix::fs::FileTypeExt;
+    let fixture = Fixture::in_tmp();
+    fixture.database(vec![fixture.installation()]);
+    fixture.registration(&fixture.prefix, "install-1");
+    let socket = fixture.prefix.join("bin/tool");
+    fs::remove_file(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let report = fixture.read().unwrap().doctor().unwrap();
+    assert!(!report.healthy());
+    assert_eq!(report.files_checked, 1);
+    assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+    assert_eq!(report.issues[0].code, DoctorIssueCode::Nonregular);
+    assert_eq!(report.issues[0].path, socket);
+    assert!(fs::symlink_metadata(&socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
+    drop(listener);
+}
+
+#[test]
+fn doctor_reports_dangling_payload_symlink_as_symlink() {
+    let fixture = Fixture::new();
+    fixture.database(vec![fixture.installation()]);
+    fixture.registration(&fixture.prefix, "install-1");
+    let link = fixture.prefix.join("bin/tool");
+    fs::remove_file(&link).unwrap();
+    symlink(fixture.directory.path().join("absent"), &link).unwrap();
+    let report = fixture.read().unwrap().doctor().unwrap();
+    assert!(!report.healthy());
+    assert_eq!(report.files_checked, 1);
+    assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+    assert_eq!(report.issues[0].code, DoctorIssueCode::Symlink);
+    assert_eq!(report.issues[0].path, link);
 }
 
 #[test]

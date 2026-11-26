@@ -239,6 +239,7 @@ export class Instance {
         }
       }
       this.presenter?.abort();
+      await this.pump;
       this.connection = this.retired = this.pending = undefined;
       this.state = "detached";
       this.lastError = undefined;
@@ -282,11 +283,14 @@ export class Instance {
     clearInterval(this.timer);
     this.timer = undefined;
     await this.pump;
-    return (
-      this.controller?.stop().catch((error) => {
+    try {
+      await this.controller?.stop().catch((error) => {
         this.lastError = error;
-      }) ?? Promise.resolve()
-    );
+      });
+    } finally {
+      this.presenter?.abort();
+      await this.pump;
+    }
   }
   lost(connection, error = new AwError("ECONNRESET", { transport: true })) {
     if (this.connection === connection) {

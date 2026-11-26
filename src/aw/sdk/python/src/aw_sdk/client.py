@@ -215,6 +215,7 @@ class Instance:
                     connection["identity"], {"action": "release", "handle": connection["handle"]}
                 )
                 connection["released"] = True
+            await self._stop_presenter()
             self.connection = self.retired = self.pending = None
             self.state, self.last_error = "detached", None
         finally:
@@ -260,17 +261,21 @@ class Instance:
                     return
             await asyncio.sleep(self.reconnect_ms / 1000)
 
-    async def stop(self) -> None:
+    async def _stop_presenter(self) -> None:
         if self._presenter is not None:
             self._presenter.cancel()
             await asyncio.gather(self._presenter, return_exceptions=True)
             self._presenter = None
+
+    async def stop(self) -> None:
+        await self._stop_presenter()
         if self.controller:
             await self.controller.stop()
         if self._loop is not None:
             self._loop.cancel()
             await asyncio.gather(self._loop, return_exceptions=True)
             self._loop = None
+        await self._stop_presenter()
 
     def lost(self, connection: dict, error: AwError | None = None) -> None:
         error = error or AwError("ECONNRESET", unavailable=True)

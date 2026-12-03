@@ -182,13 +182,19 @@ impl SkillStore {
                         continue;
                     }
                 };
+                // Skip hidden entries (`.` prefix) before category classification
+                // so a folder containing only hidden skills never becomes an
+                // empty category or triggers a non-UTF-8 category error.
+                if is_hidden(&child) {
+                    continue;
+                }
                 match probe_regular_skill_md(&child) {
                     Ok(true) => {}
-                    Err(e) if !is_hidden(&child) => {
+                    Err(e) => {
                         errors.push(manifest_probe_error(&child, e));
                         continue;
                     }
-                    _ => continue,
+                    Ok(false) => continue,
                 }
                 let Some(category) = path.file_name().and_then(|n| n.to_str()) else {
                     errors.push(non_utf8_name_error(&path));
@@ -199,16 +205,14 @@ impl SkillStore {
                     self.categories.insert(category.to_owned(), meta);
                     found_category = true;
                 }
-                if !is_hidden(&child) {
-                    self.load_discovered_skill(
-                        source,
-                        &child,
-                        category,
-                        config,
-                        &mut loaded_count,
-                        &mut errors,
-                    );
-                }
+                self.load_discovered_skill(
+                    source,
+                    &child,
+                    category,
+                    config,
+                    &mut loaded_count,
+                    &mut errors,
+                );
             }
         }
 
@@ -1150,6 +1154,64 @@ mod tests {
     }
 
     #[test]
+    fn test_directory_with_only_hidden_skill_is_not_a_category() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let hidden_nested = temp_dir.path().join("notes").join(".draft");
+        std::fs::create_dir_all(&hidden_nested).unwrap();
+        std::fs::write(
+            hidden_nested.join("SKILL.md"),
+            "---\nname: draft\n---\nbody\n",
+        )
+        .unwrap();
+
+        let mut store = SkillStore::new();
+        let config = ParseConfig {
+            strict: false,
+            max_skill_size: 1_048_576,
+            max_skills: 1000,
+        };
+
+        let errors = store.load_from_directory(temp_dir.path(), &config);
+
+        assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+        assert!(store.is_empty());
+        assert!(
+            store.categories.is_empty(),
+            "directory containing only hidden skills must not become a category"
+        );
+    }
+
+    #[test]
+    fn test_category_with_hidden_and_visible_skill_still_loads_visible() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let category_dir = temp_dir.path().join("notes");
+        let hidden_dir = category_dir.join(".draft");
+        let visible_dir = category_dir.join("visible");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::create_dir_all(&visible_dir).unwrap();
+        std::fs::write(hidden_dir.join("SKILL.md"), "---\nname: draft\n---\nbody\n").unwrap();
+        std::fs::write(
+            visible_dir.join("SKILL.md"),
+            "---\nname: visible\n---\nbody\n",
+        )
+        .unwrap();
+
+        let mut store = SkillStore::new();
+        let config = ParseConfig {
+            strict: false,
+            max_skill_size: 1_048_576,
+            max_skills: 1000,
+        };
+
+        let errors = store.load_from_directory(temp_dir.path(), &config);
+
+        assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+        assert!(store.categories.contains_key("notes"));
+        assert_eq!(store.list(), vec!["visible"]);
+        assert!(store.get("draft").is_none());
+    }
+
+    #[test]
     fn test_load_from_directory_ignores_files() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         std::fs::write(temp_dir.path().join("not-a-dir.txt"), "not a skill").unwrap();
@@ -1327,6 +1389,35 @@ mod tests {
 
         assert!(errors.is_empty(), "nothing to report, got {errors:?}");
         assert_eq!(store.list(), vec!["alpha", "good"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_non_utf8_dir_with_only_hidden_skill_is_ignored() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = |bytes: &[u8]| std::ffi::OsString::from_vec(bytes.to_vec());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let hidden_nested = temp_dir.path().join(raw(b"dir-\xff")).join(".draft");
+        std::fs::create_dir_all(&hidden_nested).unwrap();
+        std::fs::write(
+            hidden_nested.join("SKILL.md"),
+            "---\nname: draft\n---\nbody\n",
+        )
+        .unwrap();
+
+        let mut store = SkillStore::new();
+        let config = ParseConfig {
+            strict: false,
+            max_skill_size: 1_048_576,
+            max_skills: 1000,
+        };
+
+        let errors = store.load_from_directory(temp_dir.path(), &config);
+
+        assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+        assert!(store.is_empty());
+        assert!(store.categories.is_empty());
     }
 
     #[test]

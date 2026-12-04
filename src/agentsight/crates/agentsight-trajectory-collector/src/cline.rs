@@ -240,6 +240,14 @@ pub fn convert_cline_events(
     agent_name: &str,
 ) -> Result<AtifTrajectory> {
     let api_records: Vec<&serde_json::Value> = events.iter().filter(|e| is_api_record(e)).collect();
+    let is_skipped_user = |r: &serde_json::Value| {
+        r.get("role").and_then(|v| v.as_str()) == Some("user")
+            && content_is_empty(&strip_environment_details(&r["content"]))
+    };
+    let next_assistant = |from: usize| {
+        (from..api_records.len())
+            .find(|&i| api_records[i].get("role").and_then(|v| v.as_str()) == Some("assistant"))
+    };
     let mut requests: VecDeque<RequestUsage> = VecDeque::new();
     let mut indexed_requests: HashMap<usize, RequestUsage> = HashMap::new();
     let mut ts_by_api_index: HashMap<usize, i64> = HashMap::new();
@@ -269,14 +277,21 @@ pub fn convert_cline_events(
                     usize::try_from(idx).ok()
                 };
                 if let Some(index) = target {
-                    let index = if !is_task
-                        && api_records
-                            .get(index)
-                            .and_then(|r| r.get("role"))
-                            .and_then(|r| r.as_str())
-                            == Some("user")
+                    let index = if is_task {
+                        (index..api_records.len())
+                            .take_while(|&i| {
+                                api_records[i].get("role").and_then(|v| v.as_str()) == Some("user")
+                            })
+                            .find(|&i| !is_skipped_user(api_records[i]))
+                            .unwrap_or(index)
+                    } else if api_records
+                        .get(index)
+                        .and_then(|r| r.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("user")
                     {
-                        index.saturating_add(1)
+                        next_assistant(index.saturating_add(1))
+                            .unwrap_or_else(|| index.saturating_add(1))
                     } else {
                         index
                     };
@@ -322,25 +337,30 @@ pub fn convert_cline_events(
             .get("conversationHistoryIndex")
             .and_then(|v| v.as_i64())
         {
-            // Request markers are written before the next user API record;
-            // older writers can instead point at that user record itself.
-            let anchor_is_user = usize::try_from(index)
+            // Request markers are written before the next user API record
+            // (anchored at -1 or a prior assistant record); older writers
+            // can instead point at that user record itself.
+            let anchor_role = usize::try_from(index)
                 .ok()
                 .and_then(|i| api_records.get(i))
                 .and_then(|r| r.get("role"))
-                .and_then(|r| r.as_str())
-                == Some("user");
-            if let Some(response) = index
-                .checked_add(if anchor_is_user { 1 } else { 2 })
-                .and_then(|i| usize::try_from(i).ok())
-                .filter(|i| {
-                    api_records
-                        .get(*i)
-                        .and_then(|r| r.get("role"))
-                        .and_then(|r| r.as_str())
-                        == Some("assistant")
-                })
-            {
+                .and_then(|r| r.as_str());
+            let search_from = if anchor_role == Some("user") {
+                index.checked_add(1).and_then(|i| usize::try_from(i).ok())
+            } else if anchor_role == Some("assistant") {
+                index
+                    .checked_add(1)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|from| {
+                        (from..api_records.len()).find(|&i| {
+                            api_records[i].get("role").and_then(|v| v.as_str()) == Some("user")
+                        })
+                    })
+                    .map(|u| u.saturating_add(1))
+            } else {
+                index.checked_add(2).and_then(|i| usize::try_from(i).ok())
+            };
+            if let Some(response) = search_from.and_then(next_assistant) {
                 indexed_requests.insert(response, req);
             }
         } else {
@@ -350,6 +370,7 @@ pub fn convert_cline_events(
     }
 
     let mut wrapped = Vec::with_capacity(api_records.len());
+    let mut in_assistant_turn = false;
     for (index, record) in api_records.iter().enumerate() {
         let role = record.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let content = record
@@ -365,6 +386,7 @@ pub fn convert_cline_events(
             if content_is_empty(&stripped) {
                 continue;
             }
+            in_assistant_turn = false;
             stripped
         } else {
             content
@@ -372,12 +394,12 @@ pub fn convert_cline_events(
 
         let mut message = serde_json::json!({"role": role, "content": content});
         let response_index = if role == "user" {
-            index.saturating_add(1)
+            next_assistant(index.saturating_add(1))
         } else {
-            index
+            Some(index)
         };
-        let indexed = indexed_requests.get(&response_index);
-        let request = indexed.or_else(|| requests.front());
+        let indexed = response_index.and_then(|i| indexed_requests.get(&i));
+        let request = indexed.or_else(|| (!in_assistant_turn).then(|| requests.front()).flatten());
         if role == "assistant" {
             if let Some(req) = request {
                 if req.has_usage {
@@ -397,11 +419,11 @@ pub fn convert_cline_events(
             .copied()
             .or_else(|| request.and_then(|req| req.ts_ms))
             .and_then(iso_from_ms);
-        if role == "assistant" && indexed.is_none() {
-            // Consumed only after both the user turn ahead (which peeked the
-            // same request for its timestamp) and this response used it.
+        if role == "assistant" && !in_assistant_turn && indexed.is_none() {
+            // Consumed once by the first response of this assistant turn.
             requests.pop_front();
         }
+        in_assistant_turn = role == "assistant";
         wrapped.push(serde_json::json!({
             "type": role,
             "timestamp": timestamp,
@@ -988,5 +1010,81 @@ mod tests {
         assert_eq!(traj.steps.len(), 2);
         assert_eq!(extra["user_message_count"], serde_json::json!(1));
         assert_eq!(extra["assistant_message_count"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn test_merged_turns_and_env_only_users_preserve_request_alignment() {
+        let pt = |t: &AtifTrajectory, i: usize| t.steps[i].metrics.as_ref().unwrap().prompt_tokens;
+        let unindexed = record_array(
+            r#"[{"role":"user","content":"Turn 1"},{"role":"assistant","content":"Part 1"},
+            {"role":"user","content":[{"type":"text","text":"<environment_details>\n# env\n</environment_details>"}]},
+            {"role":"assistant","content":"Part 2"},{"role":"user","content":"Turn 2"},{"role":"assistant","content":"Answer 2"},
+            {"ts":1000,"type":"say","say":"api_req_started","text":"{\"tokensIn\":100,\"tokensOut\":40}"},
+            {"ts":5000,"type":"say","say":"api_req_started","text":"{\"tokensIn\":250,\"tokensOut\":60}"}]"#,
+        )
+        .unwrap();
+        let t1 = convert_cline_events(&unindexed, "cline").unwrap();
+        assert_eq!(t1.steps.len(), 4);
+        assert_eq!(pt(&t1, 1), Some(100));
+        assert_eq!(pt(&t1, 3), Some(250));
+        assert_eq!(
+            t1.steps[2].timestamp.as_deref(),
+            Some("1970-01-01T00:00:05.000Z")
+        );
+        assert_eq!(t1.steps[3].timestamp, t1.steps[2].timestamp);
+
+        let indexed = record_array(
+            r#"[{"role":"user","content":[{"type":"text","text":"<environment_details>\n# env\n</environment_details>"}]},
+            {"role":"user","content":"Fix bug"},{"role":"assistant","content":"Fixed"},
+            {"role":"user","content":[{"type":"text","text":"<environment_details>\n# env\n</environment_details>"}]},
+            {"role":"user","content":"Add tests"},{"role":"assistant","content":"Tested"},
+            {"ts":1000,"type":"say","say":"task","text":"Fix bug","conversationHistoryIndex":-1},
+            {"ts":1500,"type":"say","say":"api_req_started","text":"{\"tokensIn\":120,\"tokensOut\":30}","conversationHistoryIndex":0},
+            {"ts":4500,"type":"say","say":"api_req_started","text":"{\"tokensIn\":220,\"tokensOut\":50}","conversationHistoryIndex":2}]"#,
+        )
+        .unwrap();
+        let t2 = convert_cline_events(&indexed, "cline").unwrap();
+        assert_eq!(t2.steps.len(), 4);
+        assert_eq!(pt(&t2, 1), Some(120));
+        assert_eq!(pt(&t2, 3), Some(220));
+        assert_eq!(
+            t2.steps[0].timestamp.as_deref(),
+            Some("1970-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            t2.steps[2].timestamp.as_deref(),
+            Some("1970-01-01T00:00:04.500Z")
+        );
+
+        let merged_indexed = record_array(
+            r#"[{"role":"user","content":"Turn 1"},{"role":"assistant","content":"Part 1"},
+            {"role":"assistant","content":"Part 2"},{"role":"user","content":"Turn 2"},
+            {"role":"assistant","content":"Answer 2"},
+            {"ts":1000,"type":"say","say":"api_req_started","text":"{\"tokensIn\":110,\"tokensOut\":20}","conversationHistoryIndex":0},
+            {"ts":5000,"type":"say","say":"api_req_started","text":"{\"tokensIn\":330,\"tokensOut\":40}","conversationHistoryIndex":1}]"#,
+        )
+        .unwrap();
+        let t3 = convert_cline_events(&merged_indexed, "cline").unwrap();
+        assert_eq!(t3.steps.len(), 4);
+        assert_eq!(pt(&t3, 1), Some(110));
+        assert_eq!(pt(&t3, 3), Some(330));
+        assert_eq!(
+            t3.steps[2].timestamp.as_deref(),
+            Some("1970-01-01T00:00:05.000Z")
+        );
+
+        let env_then_assistant = record_array(
+            r#"[{"role":"user","content":[{"type":"text","text":"<environment_details>\n# env\n</environment_details>"}]},
+            {"role":"assistant","content":"Only reply"},
+            {"ts":1000,"type":"say","say":"task","text":"Init","conversationHistoryIndex":-1},
+            {"ts":9000,"type":"say","say":"api_req_started","text":"{\"tokensIn\":50,\"tokensOut\":10}"}]"#,
+        )
+        .unwrap();
+        let t4 = convert_cline_events(&env_then_assistant, "cline").unwrap();
+        assert_eq!(t4.steps.len(), 1);
+        assert_eq!(
+            t4.steps[0].timestamp.as_deref(),
+            Some("1970-01-01T00:00:09.000Z")
+        );
     }
 }

@@ -216,9 +216,10 @@ fn configured_scan_roots(dir: &Path) -> Vec<ScanRoot> {
 
     let root = root_from_path(dir);
     // 已知会话根目录不再递归探测，避免每轮遍历已有 Agent 的整个工程树。
-    if SESSION_ROOTS
-        .iter()
-        .any(|known| dir.ends_with(known.rel_dir))
+    if root.layout == Layout::ClineTasks
+        || SESSION_ROOTS
+            .iter()
+            .any(|known| ends_with_ignore_ascii_case(dir, known.rel_dir))
     {
         return vec![root];
     }
@@ -300,12 +301,46 @@ fn deduplicate_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
         .collect()
 }
 
+fn ends_with_ignore_ascii_case(dir: &Path, rel_dir: &str) -> bool {
+    let mut actual = dir.components().rev();
+    for expected in Path::new(rel_dir).components().rev() {
+        let Some(comp) = actual.next() else {
+            return false;
+        };
+        if !comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_path_ignore_ascii_case(dir: &Path, rel_dir: &str) -> bool {
+    let actual: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let expected: Vec<String> = Path::new(rel_dir)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    !expected.is_empty()
+        && actual.windows(expected.len()).any(|window| {
+            window
+                .iter()
+                .zip(&expected)
+                .all(|(a, e)| a.eq_ignore_ascii_case(e))
+        })
+}
+
 /// Infer the source and layout for a user-provided scan directory.
 fn root_from_path(dir: &Path) -> ScanRoot {
-    let path = dir.to_string_lossy().to_lowercase();
     let matched = SESSION_ROOTS
         .iter()
-        .find(|root| path.contains(root.rel_dir));
+        .find(|root| contains_path_ignore_ascii_case(dir, root.rel_dir));
     if let Some(root) = matched {
         return ScanRoot {
             dir: dir.to_path_buf(),
@@ -319,8 +354,22 @@ fn root_from_path(dir: &Path) -> ScanRoot {
     // A `.gemini` config without the `tmp` segment is normalized onto the
     // runtime root the CLI actually writes chats under (reaching this point
     // means no known root — including `.gemini/tmp` — matched the path).
-    let is_cline = path.contains(crate::cline::STORAGE_DIR);
-    let dir = if is_cline && !dir.ends_with("tasks") {
+    let path = dir.to_string_lossy().to_lowercase();
+    let is_cline = contains_path_ignore_ascii_case(dir, crate::cline::STORAGE_DIR);
+    let has_tasks_segment = dir
+        .components()
+        .skip_while(|c| {
+            !c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(crate::cline::STORAGE_DIR)
+        })
+        .skip(1)
+        .any(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("tasks")
+        });
+    let dir = if is_cline && !has_tasks_segment {
         dir.join("tasks")
     } else if path.contains(".gemini") {
         dir.join("tmp")
@@ -350,10 +399,11 @@ fn root_from_path(dir: &Path) -> ScanRoot {
 
 /// Derive the source label from a session root path.
 fn source_from_path(dir: &Path) -> String {
+    if contains_path_ignore_ascii_case(dir, crate::cline::STORAGE_DIR) {
+        return "cline".to_string();
+    }
     let path = dir.to_string_lossy().to_lowercase();
-    if path.contains(crate::cline::STORAGE_DIR) {
-        "cline".to_string()
-    } else if path.contains(".qoderwork") {
+    if path.contains(".qoderwork") {
         "qoderwork".to_string()
     } else if path.contains(".qoder") {
         "qoder".to_string()
@@ -461,6 +511,27 @@ fn discover_in_flat_dir_recursive(
 
 fn discover_in_cline_tasks(root: &ScanRoot) -> Vec<DiscoveredSession> {
     let mut sessions = Vec::new();
+    let direct_history = root.dir.join(crate::cline::API_HISTORY_FILENAME);
+    if direct_history.is_file() {
+        let projects = root
+            .dir
+            .parent()
+            .map(crate::cline::task_projects)
+            .unwrap_or_default();
+        if let Some(session_id) = crate::cline::task_session_id(&direct_history) {
+            sessions.push(DiscoveredSession {
+                path: direct_history,
+                project: projects
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or_else(|| "(default)".to_string()),
+                session_id,
+                is_subagent: false,
+                source: root.source.clone(),
+            });
+        }
+        return sessions;
+    }
     let projects = crate::cline::task_projects(&root.dir);
     let entries = match std::fs::read_dir(&root.dir) {
         Ok(entries) => entries,
@@ -664,12 +735,7 @@ fn discover_in_project_dir(
         // Some agents store sessions under a whitelisted subdir such as
         // Qoder's `transcript/`; recurse one level so both layouts are covered.
         if is_dir && scan_subdirs.contains(&name.as_str()) {
-            sessions.extend(discover_in_project_dir(
-                &path,
-                project,
-                source,
-                scan_subdirs,
-            ));
+            sessions.extend(discover_in_project_dir(&path, project, source, &[]));
             continue;
         }
 
@@ -1401,5 +1467,81 @@ mod tests {
         {
             let _ = sessions; // just ensure it doesn't panic
         }
+    }
+
+    #[test]
+    fn test_cline_root_matching_and_single_level_subdir_scan() {
+        let base = tmp_projects_dir("cline-depth");
+        // 1. Cline storage with nested checkpoints/.claude/projects must not probe Claude roots,
+        //    and case-varied Tasks/ or tasks/<id> must not append another /tasks segment.
+        let storage = base
+            .join(".CONFIG/Code/User/globalStorage")
+            .join(crate::cline::STORAGE_DIR);
+        let ckpt_claude = storage.join("checkpoints/.claude/projects/-srv-leak");
+        std::fs::create_dir_all(&ckpt_claude).unwrap();
+        std::fs::write(ckpt_claude.join(format!("{UUID_A}.jsonl")), "{}\n").unwrap();
+        assert_eq!(configured_scan_roots(&storage).len(), 1);
+        assert_eq!(configured_scan_roots(&storage.join("tasks")).len(), 1);
+        let custom = base.join("custom").join(crate::cline::STORAGE_DIR);
+        assert!(!root_from_path(&custom.join("Tasks"))
+            .dir
+            .ends_with("Tasks/tasks"));
+        assert!(!root_from_path(&custom.join("tasks/task-1"))
+            .dir
+            .ends_with("task-1/tasks"));
+
+        // Direct tasks/<task-id> root discovers that single task (with project metadata),
+        // while tasks_backup does not falsely match SESSION_ROOTS .../tasks.
+        let state_dir = storage.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("taskHistory.json"),
+            serde_json::json!([{
+                "id": "task-1",
+                "cwdOnTaskInitialization": "/workspace/cline-app"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let single_task = storage.join("tasks/task-1");
+        std::fs::create_dir_all(&single_task).unwrap();
+        std::fs::write(
+            single_task.join(crate::cline::API_HISTORY_FILENAME),
+            "[{\"role\":\"user\",\"content\":\"hi\"}]\n",
+        )
+        .unwrap();
+        let direct_sessions = discover_sessions(Some(&[single_task]));
+        assert_eq!(direct_sessions.len(), 1);
+        assert_eq!(direct_sessions[0].session_id, "task-1");
+        assert_eq!(direct_sessions[0].project, "cline-app");
+
+        let backup_task = storage.join("tasks_backup/task-2");
+        std::fs::create_dir_all(&backup_task).unwrap();
+        std::fs::write(
+            backup_task.join(crate::cline::API_HISTORY_FILENAME),
+            "[{\"role\":\"user\",\"content\":\"hi\"}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            root_from_path(&storage.join("tasks_backup")).dir,
+            storage.join("tasks_backup/tasks")
+        );
+        assert!(discover_sessions(Some(&[storage.join("tasks_backup")])).is_empty());
+
+        // 2. scan_subdirs (`transcript`) must recurse only one level as documented.
+        let qoder = base.join(".qoder/projects/-data-app");
+        let deep = qoder.join("transcript/transcript");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            qoder.join("transcript").join(format!("{UUID_A}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        std::fs::write(deep.join(format!("{UUID_B}.jsonl")), "{}\n").unwrap();
+        let sessions = discover_sessions(Some(&[base.join(".qoder/projects")]));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, UUID_A);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

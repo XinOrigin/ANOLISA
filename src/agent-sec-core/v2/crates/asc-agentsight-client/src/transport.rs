@@ -145,14 +145,59 @@ impl UreqAgentSightTransport {
         base_url: &str,
         token_file: impl AsRef<Path>,
     ) -> Result<Self, AgentSightClientConfigError> {
-        let token =
-            fs::read(token_file).map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
-        if token.len() > MAX_TOKEN_BYTES {
+        let file = open_token_file(token_file.as_ref())?;
+        let mut token = Vec::new();
+        file.take((MAX_TOKEN_BYTES + 3) as u64)
+            .read_to_end(&mut token)
+            .map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
+        if token.len() > MAX_TOKEN_BYTES + 2 {
             return Err(AgentSightClientConfigError::InvalidCredential);
         }
         let token = std::str::from_utf8(&token)
             .map_err(|_| AgentSightClientConfigError::InvalidCredential)?;
         Self::new(base_url, token)
+    }
+}
+
+fn open_token_file(path: &Path) -> Result<fs::File, AgentSightClientConfigError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|error| {
+            if error == Errno::LOOP {
+                AgentSightClientConfigError::InvalidCredential
+            } else {
+                AgentSightClientConfigError::CredentialUnavailable
+            }
+        })?;
+        let file = fs::File::from(fd);
+        let metadata = file
+            .metadata()
+            .map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
+        if !metadata.file_type().is_file() {
+            return Err(AgentSightClientConfigError::InvalidCredential);
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
+        if !meta.file_type().is_file() {
+            return Err(AgentSightClientConfigError::InvalidCredential);
+        }
+        let file =
+            fs::File::open(path).map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| AgentSightClientConfigError::CredentialUnavailable)?;
+        if !metadata.file_type().is_file() {
+            return Err(AgentSightClientConfigError::InvalidCredential);
+        }
+        Ok(file)
     }
 }
 
@@ -252,7 +297,10 @@ pub(crate) fn normalize_base_url(base_url: &str) -> Result<String, AgentSightCli
 }
 
 fn normalize_token(token: &str) -> Result<&str, AgentSightClientConfigError> {
-    let token = token.trim_end_matches(['\r', '\n']);
+    let token = token
+        .strip_suffix("\r\n")
+        .or_else(|| token.strip_suffix(['\n', '\r']))
+        .unwrap_or(token);
     if token.is_empty()
         || token.len() > MAX_TOKEN_BYTES
         || !token.bytes().all(|byte| byte.is_ascii_graphic())
@@ -387,5 +435,75 @@ mod tests {
 
         let valid_ipv6 = UreqAgentSightTransport::new("http://[::1]:7396/api/", "token").unwrap();
         assert_eq!(valid_ipv6.base_url, "http://[::1]:7396/api");
+    }
+
+    #[test]
+    fn token_file_bounds_reads_single_newline_and_regular_files() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("asc-token-{}", uuid::Uuid::new_v4())));
+        fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("token");
+        let max_token = "a".repeat(MAX_TOKEN_BYTES);
+        for suffix in ["\n", "\r\n"] {
+            fs::write(&path, format!("{max_token}{suffix}")).unwrap();
+            assert!(
+                UreqAgentSightTransport::from_token_file("http://127.0.0.1:7396/api", &path)
+                    .is_ok()
+            );
+        }
+        for invalid in [
+            "a".repeat(MAX_TOKEN_BYTES + 1),
+            "token\n\n".to_owned(),
+            "a".repeat(MAX_TOKEN_BYTES * 4),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                UreqAgentSightTransport::from_token_file("http://127.0.0.1:7396/api", &path)
+                    .unwrap_err(),
+                AgentSightClientConfigError::InvalidCredential
+            );
+        }
+        assert_eq!(
+            UreqAgentSightTransport::from_token_file(
+                "http://127.0.0.1:7396/api",
+                dir.0.join("missing")
+            )
+            .unwrap_err(),
+            AgentSightClientConfigError::CredentialUnavailable
+        );
+        assert_eq!(
+            UreqAgentSightTransport::from_token_file("http://127.0.0.1:7396/api", &dir.0)
+                .unwrap_err(),
+            AgentSightClientConfigError::InvalidCredential
+        );
+        #[cfg(unix)]
+        {
+            fs::write(&path, "valid-token\n").unwrap();
+            let link = dir.0.join("token-link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_eq!(
+                UreqAgentSightTransport::from_token_file("http://127.0.0.1:7396/api", &link)
+                    .unwrap_err(),
+                AgentSightClientConfigError::InvalidCredential
+            );
+            let fifo = dir.0.join("token-fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                UreqAgentSightTransport::from_token_file("http://127.0.0.1:7396/api", &fifo)
+                    .unwrap_err(),
+                AgentSightClientConfigError::InvalidCredential
+            );
+        }
     }
 }

@@ -83,12 +83,15 @@ pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec
 
     let max = opts.max.unwrap_or(DEFAULT_MAX_HITS);
     let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
+    let root = &svc.mount.root;
     let mut hits = Vec::new();
 
     'outer: for entry in WalkDir::new(&dir)
         .max_depth(MAX_DEPTH)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| {
+            !e.path().starts_with(&meta_dir) && !safe_fs::is_under_git(e.path(), root)
+        })
     {
         let entry = match entry {
             Ok(e) => e,
@@ -195,5 +198,30 @@ mod tests {
         .expect("grep must not panic on a mid-character line cap");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text.chars().count(), MAX_LINE_LEN / 3);
+    }
+
+    #[test]
+    fn grep_skips_git_dir() {
+        let tmp = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.git.enabled = true;
+        config.memory.git.auto_commit = true;
+        let svc = MemoryService::new(config).unwrap();
+
+        let notes = svc.mount.root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("hello.md"), "sentinel-needle\n").unwrap();
+        crate::git_repo::commit_all(&svc.mount.root, "seed note").unwrap();
+        assert!(svc.mount.root.join(".git").is_dir());
+        std::fs::write(svc.mount.root.join(".git/description"), "sentinel-needle\n").unwrap();
+
+        let hits = grep(&svc, "sentinel-needle", GrepOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1, "mem_grep leaked .git entries: {hits:?}");
+        assert_eq!(hits[0].path, "notes/hello.md");
     }
 }

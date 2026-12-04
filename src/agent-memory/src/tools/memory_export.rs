@@ -146,6 +146,7 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
 
     let meta_dir = svc.mount.meta_dir.clone();
     let tasks_dir = svc.mount.root.join("tasks");
+    let root = &svc.mount.root;
 
     for entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -154,6 +155,7 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             // Prune excluded subtrees before descent so their I/O failures
             // cannot prevent exporting the requested memories.
             !e.path().starts_with(&meta_dir)
+                && !crate::safe_fs::is_under_git(e.path(), root)
                 && (filter.include_tasks || !e.path().starts_with(&tasks_dir))
         })
     {
@@ -376,5 +378,53 @@ mod tests {
         assert_eq!(fm.get("title").unwrap(), "Test");
         assert!(fm.contains_key("next_steps"));
         assert_eq!(body, Some("Body"));
+    }
+
+    #[test]
+    fn export_skips_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.git.enabled = true;
+        config.memory.git.auto_commit = true;
+        let svc = MemoryService::new(config).unwrap();
+
+        let notes = svc.mount.root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("hello.md"),
+            "---\nid: n1\ncategory: lesson\n---\nhello",
+        )
+        .unwrap();
+        crate::git_repo::commit_all(&svc.mount.root, "seed note").unwrap();
+        assert!(svc.mount.root.join(".git").is_dir());
+        std::fs::write(
+            svc.mount.root.join(".git/internal.md"),
+            "---\nid: g1\ncategory: lesson\n---\ngit internal",
+        )
+        .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&memory_export(&svc, &ExportFilter::default()).unwrap()).unwrap();
+        let paths: Vec<&str> = value["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"notes/hello.md"),
+            "missing user file: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|p| *p != ".git" && !p.starts_with(".git/")),
+            "memory_export leaked .git entries: {paths:?}"
+        );
     }
 }

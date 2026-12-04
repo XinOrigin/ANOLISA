@@ -408,6 +408,12 @@ impl SandboxBackend for DockerBackend {
     fn execute_bound(&self, spec: &ExecutionSpec) -> Result<ExecutionResult, PepError> {
         self.run(spec).map_err(PepError::from)
     }
+
+    fn preflight(&self, spec: &ExecutionSpec) -> Result<(), PepError> {
+        Self::validate_sources(spec)?;
+        translate::translate(spec, &self.config, "asc-sandbox-preflight")?;
+        Ok(())
+    }
 }
 
 // Docker expands the file to JSON; compare the full policy, not permissive heuristics.
@@ -487,5 +493,34 @@ mod tests {
             error.to_string().contains("docker CLI not found"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn preflight_rejects_unexpressible_or_missing_docker_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let backend = DockerBackend::new(DockerConfig {
+            cli: "/usr/bin/true".into(),
+            host: "unix:///var/run/docker.sock".into(),
+            guard: None,
+            image: "agent:1.0".into(),
+            memory: None,
+            cpus: None,
+            pids_limit: None,
+        })
+        .unwrap();
+        let mut spec: ExecutionSpec = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "launch": {"program": "/usr/bin/python3", "resolved_program": "/usr/bin/python3", "args": [], "cwd": work, "env": {}},
+            "permissions": {"version": 1, "filesystem": {"default": "deny", "rules": [{"effect": "allow", "path": work, "rights": ["read"]}]}, "execution": {"deny_paths": []}, "network": {"mode": "off"}},
+            "path_facts": []
+        })).unwrap();
+        SandboxBackend::preflight(&backend, &spec).unwrap();
+        spec.permissions.execution.deny_paths = vec![work.to_str().unwrap().into()];
+        assert!(matches!(
+            SandboxBackend::preflight(&backend, &spec),
+            Err(PepError::Unsupported(_))
+        ));
     }
 }

@@ -103,7 +103,7 @@ pub fn translate(
                 rule.path
             )));
         }
-        if rule.path.contains([':', ',']) {
+        if rule.path.contains([':', ',', '"', '\n', '\r']) {
             return Err(DockerError::Unsupported(format!(
                 "path cannot be expressed as a docker bind mount: {}",
                 rule.path
@@ -376,6 +376,11 @@ mod tests {
                 "{fragment}: {error}"
             );
             assert!(error.to_string().contains(fragment), "{fragment}: {error}");
+        }
+        for path in ["/work/a\"b", "/work/a\nb", "/work/a\rb"] {
+            let spec = spec(&serde_json::json!([allow(path, &["read"])]), path);
+            let error = translate(&spec, &config(), "asc-sandbox-test").unwrap_err();
+            assert!(matches!(error, DockerError::Unsupported(_)), "{error}");
         }
     }
 

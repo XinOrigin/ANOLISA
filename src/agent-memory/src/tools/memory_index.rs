@@ -128,12 +128,15 @@ pub fn parse_index(content: &str) -> Vec<IndexEntry> {
 /// Build a complete index by scanning all .md files in the mount.
 pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
     let meta_dir = svc.mount.meta_dir.clone();
+    let root = &svc.mount.root;
     let mut entries = Vec::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| {
+            !e.path().starts_with(&meta_dir) && !crate::safe_fs::is_under_git(e.path(), root)
+        })
     {
         let dir_entry = match dir_entry {
             Ok(e) => e,

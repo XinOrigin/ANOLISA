@@ -80,6 +80,7 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
     };
     let mut out = Vec::new();
     let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
+    let root = &svc.mount.root;
 
     for entry in WalkDir::new(&resolved)
         .min_depth(1)
@@ -91,8 +92,8 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Always hide the .anolisa meta dir
-            !e.path().starts_with(&meta_dir)
+            // Always hide the .anolisa meta dir and git internals (.git/)
+            !e.path().starts_with(&meta_dir) && !crate::safe_fs::is_under_git(e.path(), root)
         })
     {
         let entry = match entry {
@@ -141,4 +142,52 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
     svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(out.len() as u64));
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use tempfile::tempdir;
+
+    #[test]
+    fn list_skips_git_dir() {
+        let tmp = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.git.enabled = true;
+        config.memory.git.auto_commit = true;
+        let svc = MemoryService::new(config).unwrap();
+
+        let notes = svc.mount.root.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("hello.md"), "real note").unwrap();
+        crate::git_repo::commit_all(&svc.mount.root, "seed note").unwrap();
+        assert!(svc.mount.root.join(".git").is_dir());
+
+        for recursive in [false, true] {
+            let entries = list(
+                &svc,
+                "",
+                ListOptions {
+                    recursive,
+                    glob: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e.path != ".git" && !e.path.starts_with(".git/")),
+                "mem_list(recursive={recursive}) leaked .git entries: {entries:?}"
+            );
+            if recursive {
+                assert!(entries.iter().any(|e| e.path == "notes/hello.md"));
+            }
+        }
+    }
 }

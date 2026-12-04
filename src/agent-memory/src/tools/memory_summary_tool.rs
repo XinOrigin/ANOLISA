@@ -90,6 +90,7 @@ fn parse_frontmatter_list(fm: &HashMap<String, String>, key: &str) -> Vec<String
 /// Generate a memory summary by scanning the mount root.
 pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<MemorySummary> {
     let meta_dir = svc.mount.meta_dir.clone();
+    let root = &svc.mount.root;
     let mut summary = MemorySummary {
         total_memories: 0,
         auto_created: 0,
@@ -110,7 +111,9 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| {
+            !e.path().starts_with(&meta_dir) && !crate::safe_fs::is_under_git(e.path(), root)
+        })
     {
         let dir_entry = match dir_entry {
             Ok(e) => e,

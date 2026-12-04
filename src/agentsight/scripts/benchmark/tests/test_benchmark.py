@@ -1003,6 +1003,59 @@ def test_render_report_cli_handles_missing_artifacts(
     assert "No load summary" in report
 
 
+def test_render_report_hardens_load_counters_validation_and_agent_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [("benchmark_requests", 4), ("benchmark_http_success", 3), ("benchmark_http_success", -2),
+            ("benchmark_http_success", 1.5), ("benchmark_timeouts", 1), ("benchmark_timeouts", -1), ("benchmark_timeouts", 0.25)]
+    load_path = tmp_path / "k6.jsonl"
+    load_path.write_text("\n".join(json.dumps({"metric": m, "data": {"value": v}}) for m, v in rows) + "\n")
+    load = render_report.summarize_load(load_path)
+    assert (load["requests"], load["http_success"], load["timeouts"]) == (4, 3, 1)
+
+    bad_dir, bad_utf8, non_dict = tmp_path / "as_dir", tmp_path / "bad.json", tmp_path / "list.json"
+    deep_json, missing_file = tmp_path / "deep.json", tmp_path / "missing.json"
+    bad_dir.mkdir()
+    bad_utf8.write_bytes(b"\xff\xfe")
+    non_dict.write_text("[1, 2]", encoding="utf-8")
+    deep_json.write_text('{"a":' * 10000 + "1" + "}" * 10000, encoding="utf-8")
+    too_long = tmp_path / ("x" * 1000)
+    output, summary_out = tmp_path / "report.md", tmp_path / "summary.json"
+    base_argv = ["render_report.py", "--output", str(output), "--protocol", "sse", "--qps", "5", "--duration", "2"]
+    for bad in (bad_dir, bad_utf8, non_dict, deep_json, missing_file, too_long):
+        monkeypatch.setattr(sys, "argv", [*base_argv, "--validation-report", str(bad), "--agent-summary", str(bad)])
+        assert render_report.main() == 0
+
+    val_file, agent_file = tmp_path / "val.json", tmp_path / "agent.json"
+    val_file.write_text(json.dumps({"match_ratio": True, "token_accuracy": "nan", "completeness_ratio": 0.9}))
+    agent_file.write_text(
+        '{"passed": false, "distinct_agent_pids": true, "requested_agents": NaN,'
+        ' "peak_active_streams": 3, "average_active_streams": Infinity,'
+        ' "agents": ["not-a-dict",'
+        ' {"agent": 0, "pid": null, "tokens_per_second": 12.5, "error": null},'
+        ' {"agent": "a|1\\r\\n", "pid": NaN, "tokens_per_second": Infinity, "error": "line1\\r\\na|b"},'
+        ' {"agent": Infinity, "pid": true, "tokens_per_second": 1.0, "error": NaN}]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", [*base_argv, "--load-results", str(load_path), "--validation-report", str(val_file),
+                                      "--agent-summary", str(agent_file), "--summary-output", str(summary_out)])
+    assert render_report.main() == 0
+    md = output.read_text(encoding="utf-8")
+    assert "Agents: — distinct client PIDs; target: —." in md
+    assert "Active streams: peak 3, average —." in md
+    assert "| 0 | n/a | 12.50 |  |" in md
+    assert "| a\\|1   | n/a | — | line1  a\\|b |" in md
+    assert "| n/a | n/a | 1.00 |  |" in md
+    assert "None" not in md and "NaN" not in md and "Infinity" not in md
+    summary_text = summary_out.read_text(encoding="utf-8")
+    assert "NaN" not in summary_text and "Infinity" not in summary_text
+    summary = json.loads(summary_text)
+    assert summary["trace_match_rate"] is None and summary["token_accuracy"] is None
+    assert summary["agent_load"]["requested_agents"] is None
+    assert summary["agent_load"]["average_active_streams"] is None
+    assert summary["agent_load"]["agents"][2]["pid"] is None
+
+
 def test_mock_server_serves_json_and_sse_over_https(tmp_path: Path) -> None:
     cert = tmp_path / "server.crt"
     key = tmp_path / "server.key"

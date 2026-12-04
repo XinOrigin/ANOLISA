@@ -197,6 +197,8 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
         skip()
 
     # 3. Extract tools array.
+    raw_session_id = input_data.get("session_id")
+    session_id = raw_session_id if isinstance(raw_session_id, str) else ""
     tools, tools_declared, visible_context = adapter.schema_input(input_data)
     if not tools:
         # A host that declares no tools for this turn (empty canonical array)
@@ -205,15 +207,13 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
         # for schema compression to work on. That skip used to be silent, so
         # "0 schema records" could not be told apart from "hook never ran";
         # warn once per session instead.
-        if not tools_declared and _should_warn_no_tools(
-            str(input_data.get("session_id", ""))
-        ):
+        if not tools_declared and _should_warn_no_tools(session_id):
             _skip_with_message(adapter, adapter.schema_missing_message(input_data))
         skip()
 
     # 4. Extract caller context
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
+    raw_tool_use_id = adapter.tool_call_id(input_data)
+    tool_use_id = raw_tool_use_id if isinstance(raw_tool_use_id, str) else ""
 
     # 5. Compress schemas via the unified entry point (one subprocess).
     request = build_before_model_request(

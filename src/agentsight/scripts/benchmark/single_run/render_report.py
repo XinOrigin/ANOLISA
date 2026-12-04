@@ -8,6 +8,7 @@ import csv
 import gzip
 import json
 import logging
+import math
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -104,17 +105,13 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
         if metric == "http_req_duration" and latency["benchmark_latency"]:
             continue
         value = numeric(data.get("value"))
-        if (
-            metric == "benchmark_requests"
-            and value is not None
-            and value >= 0
-            and value.is_integer()
-        ):
+        is_counter = value is not None and value >= 0 and value.is_integer()
+        if metric == "benchmark_requests" and is_counter:
             result["requests"] += int(value)
             result["requests_observed"] = True
-        elif metric == "benchmark_http_success" and value is not None:
+        elif metric == "benchmark_http_success" and is_counter:
             result["http_success"] += int(value)
-        elif metric == "benchmark_timeouts" and value is not None:
+        elif metric == "benchmark_timeouts" and is_counter:
             result["timeouts"] += int(value)
         elif metric in LOAD_METRICS and value is not None:
             latency[metric].append(value)
@@ -337,9 +334,9 @@ def build_summary(
         "drop_rate": max(observable_rates) if observable_rates else None,
         "drop_rate_source": drop_rate_source,
         "capture_loss_rate": capture_loss_rate,
-        "trace_match_rate": validation.get("match_ratio") if validation else None,
+        "trace_match_rate": numeric(validation.get("match_ratio")) if validation else None,
         "trace_completeness": completeness,
-        "token_accuracy": validation.get("token_accuracy") if validation else None,
+        "token_accuracy": numeric(validation.get("token_accuracy")) if validation else None,
         "process_survived": (
             alive["min"] >= 1 if alive.get("min") is not None else None
         ),
@@ -558,6 +555,49 @@ def render_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _load_json_object(path: Path | None) -> dict[str, Any] | None:
+    """Read an optional JSON object artifact, ignoring unreadable or invalid files."""
+    if path is None:
+        return None
+    try:
+        if not path.exists():
+            return None
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _non_negative_int(value: Any) -> int | None:
+    """Return a non-negative finite integer count, rejecting bools and NaN/Inf."""
+    num = numeric(value)
+    if num is None or num < 0 or not num.is_integer():
+        return None
+    return int(num)
+
+
+def _markdown_cell(value: Any, *, missing: str = "", reject_bool: bool = False) -> str:
+    """Format a Markdown table cell without None/NaN/Inf or table-breaking chars."""
+    if (
+        value is None
+        or (reject_bool and isinstance(value, bool))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        return missing
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _sanitize_json(value: Any) -> Any:
+    """Replace non-finite floats with None so strict JSON serialization succeeds."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -571,16 +611,7 @@ def main() -> int:
     parser.add_argument("--summary-output", type=Path)
     parser.add_argument("--agent-summary", type=Path)
     args = parser.parse_args()
-    validation = None
-    if args.validation_report and args.validation_report.exists():
-        try:
-            loaded_validation = json.loads(
-                args.validation_report.read_text(encoding="utf-8")
-            )
-        except json.JSONDecodeError:
-            loaded_validation = None
-        if isinstance(loaded_validation, dict):
-            validation = loaded_validation
+    validation = _load_json_object(args.validation_report)
     load = (
         summarize_h2load(args.load_log)
         if args.protocol == "h2"
@@ -603,28 +634,38 @@ def main() -> int:
         load_log_artifact=args.load_log,
         metrics_artifact=args.metrics,
     )
-    agent_load = None
-    if args.agent_summary:
-        agent_load = json.loads(args.agent_summary.read_text(encoding="utf-8"))
+    agent_load = _load_json_object(args.agent_summary)
+    if agent_load is not None:
         lines = [
             "\n## Independent agent load\n",
-            f"Load verification: {'PASS' if agent_load['passed'] else 'FAIL'}\n",
-            f"Agents: {agent_load['distinct_agent_pids']} distinct client PIDs; "
-            f"target: {agent_load['requested_agents']}.",
-            f"Active streams: peak {agent_load['peak_active_streams']}, "
-            f"average {agent_load['average_active_streams']:.2f}.",
-            f"Received output: {agent_load['received_output_tokens_per_second']:.2f} tokens/s; "
-            f"target per agent: {agent_load['target_tokens_per_second_per_agent']:.2f} tokens/s.",
-            "Fixture: synthetic ` x` (one test token per SSE delta). Output rates cover the measurement window; "
-            "token reconciliation above includes synthetic input usage and drained responses.",
+            f"Load verification: {'PASS' if agent_load.get('passed') is True else 'FAIL'}\n",
+            (
+                f"Agents: {display(_non_negative_int(agent_load.get('distinct_agent_pids')))} distinct client PIDs; "
+                f"target: {display(_non_negative_int(agent_load.get('requested_agents')))}."
+            ),
+            (
+                f"Active streams: peak {display(_non_negative_int(agent_load.get('peak_active_streams')))}, "
+                f"average {display(numeric(agent_load.get('average_active_streams')))}."
+            ),
+            (
+                f"Received output: {display(numeric(agent_load.get('received_output_tokens_per_second')))} tokens/s; "
+                f"target per agent: {display(numeric(agent_load.get('target_tokens_per_second_per_agent')))} tokens/s."
+            ),
+            (
+                "Fixture: synthetic ` x` (one test token per SSE delta). Output rates cover the measurement window; "
+                "token reconciliation above includes synthetic input usage and drained responses."
+            ),
             "\n| Agent | PID | Measured output tok/s | Error |",
             "| ---: | ---: | ---: | --- |",
         ]
-        for agent in agent_load["agents"]:
-            error = str(agent.get("error", "")).replace("|", "\\|").replace("\n", " ")
-            lines.append(
-                f"| {agent['agent']} | {agent['pid']} | {agent['tokens_per_second']:.2f} | {error} |"
-            )
+        raw_agents = agent_load.get("agents")
+        for agent in raw_agents if isinstance(raw_agents, list) else []:
+            if not isinstance(agent, dict):
+                continue
+            aid_str = _markdown_cell(agent.get("agent"), missing="n/a", reject_bool=True)
+            pid_str = _markdown_cell(agent.get("pid"), missing="n/a", reject_bool=True)
+            err = _markdown_cell(agent.get("error"), missing="")
+            lines.append(f"| {aid_str} | {pid_str} | {display(numeric(agent.get('tokens_per_second')))} | {err} |")
         report += "\n".join(lines) + "\n"
     args.output.write_text(report, encoding="utf-8")
     if args.summary_output:
@@ -639,9 +680,10 @@ def main() -> int:
             validation=validation,
         )
         if agent_load is not None:
-            summary["agent_load"] = agent_load
+            summary["agent_load"] = _sanitize_json(agent_load)
         args.summary_output.write_text(
-            json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
     print(f"human-readable report: {args.output}")
     return 0

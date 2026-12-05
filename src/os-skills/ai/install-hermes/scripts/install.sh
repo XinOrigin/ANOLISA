@@ -430,7 +430,7 @@ install_node() {
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
             local installed_ver
-            installed_ver=$(node --version 2>/dev/null)
+            installed_ver=$(node --version 2>/dev/null || true)
             log_success "Node.js $installed_ver installed via pkg"
             HAS_NODE=true
         else
@@ -467,16 +467,20 @@ install_node() {
 
     # Resolve the latest v22.x.x tarball name from the index page
     local index_url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/"
-    local tarball_name
-    tarball_name=$(curl -fsSL "$index_url" \
-        | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.xz" \
-        | head -1)
+    local index_html=""
+    index_html=$(curl -fsSL "$index_url" 2>/dev/null) || index_html=""
+    local tarball_name=""
+    if [ -n "$index_html" ] && command -v xz >/dev/null 2>&1; then
+        tarball_name=$(printf '%s\n' "$index_html" \
+            | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.xz" \
+            | head -1 || true)
+    fi
 
-    # Fallback to .tar.gz if .tar.xz not available
-    if [ -z "$tarball_name" ]; then
-        tarball_name=$(curl -fsSL "$index_url" \
+    # Fallback to .tar.gz if .tar.xz not available or xz is not installed
+    if [ -z "$tarball_name" ] && [ -n "$index_html" ]; then
+        tarball_name=$(printf '%s\n' "$index_html" \
             | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.gz" \
-            | head -1)
+            | head -1 || true)
     fi
 
     if [ -z "$tarball_name" ]; then
@@ -487,8 +491,11 @@ install_node() {
     fi
 
     local download_url="${index_url}${tarball_name}"
-    local tmp_dir
-    tmp_dir=$(mktemp -d)
+    local tmp_dir=""
+    if ! tmp_dir=$(mktemp -d) || [ -z "$tmp_dir" ]; then
+        log_warn "Could not create temporary directory for Node.js download"
+        HAS_NODE=false; return 0
+    fi
 
     log_info "Downloading $tarball_name..."
     if ! curl -fsSL "$download_url" -o "$tmp_dir/$tarball_name"; then
@@ -499,27 +506,45 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    fi
-
-    local extracted_dir
-    extracted_dir=$(ls -d "$tmp_dir"/node-v* 2>/dev/null | head -1)
-
-    if [ ! -d "$extracted_dir" ]; then
+    local tar_flags="xzf"
+    if [[ "$tarball_name" == *.tar.xz ]]; then tar_flags="xf"; fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
         log_warn "Extraction failed"
-        rm -rf "$tmp_dir"
-        HAS_NODE=false
-        return 0
+        rm -rf "$tmp_dir"; HAS_NODE=false; return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    local extracted_dir="" candidate installed_ver=""
+    for candidate in "$tmp_dir"/node-v*; do
+        if [ -d "$candidate" ]; then extracted_dir="$candidate"; break; fi
+    done
+    if [ -n "$extracted_dir" ] && [ -x "$extracted_dir/bin/node" ]; then
+        installed_ver=$("$extracted_dir/bin/node" --version 2>/dev/null || true)
+    fi
+    if [ -z "$installed_ver" ]; then
+        log_warn "Extraction failed (Node.js binary missing or not runnable)"
+        rm -rf "$tmp_dir"; HAS_NODE=false; return 0
+    fi
+
+    # Stage into $HERMES_HOME before replacing any existing installation
+    local staging_dir="$HERMES_HOME/.node.staging.$$" backup_dir="$HERMES_HOME/.node.backup.$$"
+    if ! mkdir -p "$HERMES_HOME" || ! rm -rf "$staging_dir" "$backup_dir" || ! mv "$extracted_dir" "$staging_dir"; then
+        log_warn "Failed to install Node.js into $HERMES_HOME/node"
+        rm -rf "$staging_dir" "$tmp_dir"; HAS_NODE=false; return 0
+    fi
     rm -rf "$tmp_dir"
+    if [ -e "$HERMES_HOME/node" ] || [ -L "$HERMES_HOME/node" ]; then
+        if ! mv "$HERMES_HOME/node" "$backup_dir"; then
+            log_warn "Failed to replace existing $HERMES_HOME/node"
+            rm -rf "$staging_dir"; HAS_NODE=false; return 0
+        fi
+    fi
+    if ! mv "$staging_dir" "$HERMES_HOME/node"; then
+        [ ! -e "$backup_dir" ] && [ ! -L "$backup_dir" ] || mv "$backup_dir" "$HERMES_HOME/node" 2>/dev/null || true
+        rm -rf "$staging_dir"
+        log_warn "Failed to activate $HERMES_HOME/node"
+        HAS_NODE=false; return 0
+    fi
+    rm -rf "$backup_dir"
 
     mkdir -p "$HOME/.local/bin"
     ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
@@ -528,8 +553,6 @@ install_node() {
 
     export PATH="$HERMES_HOME/node/bin:$PATH"
 
-    local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
     log_success "Node.js $installed_ver installed to ~/.hermes/node/"
     HAS_NODE=true
 }

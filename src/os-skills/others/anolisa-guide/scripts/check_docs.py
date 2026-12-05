@@ -202,6 +202,26 @@ def run_crawl(output_dir: Path) -> bool:
         return False
 
 
+def _has_markdown_docs(directory: Path) -> bool:
+    """检查目录中是否至少包含一个可读的非空 UTF-8 Markdown 文档"""
+    try:
+        if not directory.is_dir():
+            return False
+        for path in directory.glob("*.md"):
+            try:
+                if not path.is_file():
+                    continue
+                with path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.strip():
+                            return True
+            except (OSError, UnicodeDecodeError):
+                continue
+        return False
+    except OSError:
+        return False
+
+
 def main():
     """主函数：检查并选择文档目录（优先静态文档）"""
     
@@ -242,10 +262,15 @@ def main():
         print(CACHE_DIR)
         return 0
     
-    # 4. 爬取失败，使用静态文档兜底
-    if STATIC_DIR.exists():
+    # 4. 爬取失败，优先使用可读的静态文档兜底，其次回退到已有缓存文档
+    if _has_markdown_docs(STATIC_DIR):
         print("[兜底] 使用静态文档")
         print(STATIC_DIR)
+        return 0
+
+    if _has_markdown_docs(CACHE_DIR):
+        print("[兜底] 使用已有缓存文档")
+        print(CACHE_DIR)
         return 0
     
     # 5. 完全失败

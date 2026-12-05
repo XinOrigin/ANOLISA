@@ -43,6 +43,7 @@ pub(crate) enum RoutineFamily {
     NpmFetch,
     NpmSpinner,
     PnpmProgress,
+    PlaywrightPass,
     JestPass,
     GoDownload,
     GoPass,
@@ -62,6 +63,7 @@ impl RoutineFamily {
             Self::NpmFetch => "package fetch",
             Self::NpmSpinner => "spinner progress",
             Self::PnpmProgress => "package progress",
+            Self::PlaywrightPass => "passing test",
             Self::JestPass => "passing test suite",
             Self::GoDownload => "dependency download",
             Self::GoPass => "passing package",
@@ -116,8 +118,9 @@ pub(crate) fn format_evidence(format: BuildLogFormat, line: &str) -> Evidence {
             starts_any(trimmed, &["Test Suites:", "Snapshots:"])
                 || (trimmed.starts_with("Tests:")
                     && (lower.contains("passed") || lower.contains("failed"))),
-            starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
-                || (trimmed.starts_with('✓') || trimmed.starts_with('✕')),
+            !super::playwright::is_playwright_test_row(trimmed)
+                && (starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
+                    || (trimmed.starts_with('✓') || trimmed.starts_with('✕'))),
         ),
         BuildLogFormat::Go => (
             starts_any(trimmed, &["=== RUN", "--- PASS:", "--- FAIL:"])
@@ -328,8 +331,9 @@ fn routine_family(
                 None
             }
         }
-        BuildLogFormat::Jest => (trimmed.starts_with("PASS ") || trimmed.starts_with('✓'))
-            .then_some(RoutineFamily::JestPass),
+        BuildLogFormat::Jest => (!super::playwright::is_playwright_test_row(trimmed)
+            && (trimmed.starts_with("PASS ") || trimmed.starts_with('✓')))
+        .then_some(RoutineFamily::JestPass),
         BuildLogFormat::Go => {
             if trimmed.starts_with("go: downloading ") {
                 Some(RoutineFamily::GoDownload)

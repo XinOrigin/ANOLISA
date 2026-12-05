@@ -19,11 +19,34 @@ fn line_is_search_hit(line: &str) -> bool {
         return false;
     };
     let path = &line[..colon];
-    // Require a path-looking prefix so `12:30:00` timestamps do not match.
-    if path.is_empty() || !(path.contains('/') || path.contains('.')) {
+    // Require a path-looking prefix so `12:30:00` timestamps and indented/test-runner rows
+    // (such as Playwright `[chromium] › tests/a.spec.ts:12:5 › ...`) do not match.
+    if path.is_empty()
+        || path.starts_with(char::is_whitespace)
+        || path.contains(" › ")
+        || path.contains(" > ")
+        || has_line_progress_prefix(path)
+        || !(path.contains('/') || path.contains('.'))
+    {
         return false;
     }
     let rest = &line[colon + 1..];
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     digits >= 1 && rest.as_bytes().get(digits) == Some(&b':')
+}
+
+fn has_line_progress_prefix(path: &str) -> bool {
+    let Some(inner) = path.strip_prefix('[') else {
+        return false;
+    };
+    let Some((progress, _)) = inner.split_once("] ") else {
+        return false;
+    };
+    let Some((current, total)) = progress.split_once('/') else {
+        return false;
+    };
+    !current.is_empty()
+        && current.bytes().all(|b| b.is_ascii_digit())
+        && !total.is_empty()
+        && total.bytes().all(|b| b.is_ascii_digit())
 }

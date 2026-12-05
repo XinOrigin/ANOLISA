@@ -226,6 +226,44 @@ fn detects_make_style_build_log() {
 }
 
 #[test]
+fn detects_playwright_build_log_instead_of_search_results() {
+    let playwright = "Running 4 tests using 2 workers\n\n\
+                      \x20 ✓   1 [chromium] › tests/auth.spec.ts:12:5 › login works (1.2s)\n\
+                      \x20 ✓   2 [firefox] › tests/auth.spec.ts:24:5 › logout works (0.8s)\n\
+                      \x20 ok  3 [webkit] > tests/nav.spec.ts:8:3 > nav works (0.6s)\n\
+                      \x20 -   4 [chromium] › tests/skip.spec.ts:20:5 › skipped case\n\n\
+                      \x20 1 skipped\n\
+                      \x20 3 passed (2.6s)\n";
+    assert_eq!(detect(playwright), ContentType::BuildLog);
+
+    let single_project = "Running 3 tests using 1 worker\n\n\
+                          \x20 ✓  1 tests/auth.spec.ts:12:5 › login works (1.2s)\n\
+                          \x20 ✓  2 tests/auth.spec.ts:24:5 › logout works (0.8s)\n\
+                          \x20 ok 3 tests/nav.spec.ts:8:3 > nav works (0.6s)\n\n\
+                          \x20 3 passed (2.6s)\n";
+    assert_eq!(detect(single_project), ContentType::BuildLog);
+
+    let line_reporter = "Running 45 tests using 4 workers\n\n\
+                         [1/45] tests/auth.spec.ts:12:5 › login\n\
+                         [2/45] tests/auth.spec.ts:24:5 › logout\n\
+                         [3/45] tests/nav.spec.ts:8:3 › nav\n\
+                         [4/45] tests/skip.spec.ts:20:5 › skip\n";
+    assert_eq!(detect(line_reporter), ContentType::BuildLog);
+
+    let fenced_failing = "```text\n\
+         Running 3 tests using 1 worker\n\
+         \x20 ✓  1 [chromium] › tests/a.spec.ts:1:1 › pass (0.2s)\n\
+         \x20 ✘  2 [chromium] › tests/b.spec.ts:2:1 › fail (0.5s)\n\
+         \x20 1 failed\n\
+         \x20 1 passed (0.7s)\n\
+         ```\n";
+    assert_eq!(detect(fenced_failing), ContentType::PlainText);
+
+    let crlf = playwright.replace('\n', "\r\n");
+    assert_eq!(detect(&crlf), ContentType::PlainText);
+}
+
+#[test]
 fn go_test_rows_are_build_logs_before_generic_tabular_data() {
     let go = (0..30)
         .map(|index| format!("ok  \tgithub.com/acme/pkg{index:02}\t0.{index:03}s\n"))

@@ -60,6 +60,13 @@ while preserving compiler diagnostics, failures, and record order. See
 [CMake and Ninja build output](../../docs/user-guide/en/tokenless/index.md#cmake-and-ninja-build-output)
 for scope boundaries, output reconstruction, and validation limits.
 
+Playwright list-reporter and line-reporter test output reaching PostTool can omit the middle of
+long consecutive passing and skipped test runs behind Stash markers while preserving failures,
+flaky and `(retry #<digits>)` rows, call logs, attachments, summaries, and `DiagnosticFailure`
+anchors verbatim. See
+[Playwright test output](../../docs/user-guide/en/tokenless/index.md#playwright-test-output)
+for scope boundaries, recovery requirements, and validation limits.
+
 C/C++ compiler invocation streams from CMake (`VERBOSE=1`), Ninja (`-v`), and native GNU Make
 (`V=1`) across GCC and Clang reaching PostTool can also share repeated command flags,
 directory prefixes, and target suffixes without Stash while preserving diagnostics, failures,
@@ -73,7 +80,7 @@ for scope boundaries, output reconstruction, and validation limits.
 |---|---|---|
 | Schema compression | 47.3% on reference fixture | Compresses OpenAI Function Calling tool schemas |
 | Content-aware response compression | workload-dependent | Routes successful JSON through `JsonCompressor`; complete candidates retain all fields and empty values; those saving at least 15% take priority, while recoverable record arrays can be reduced to a 32-record base budget |
-| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
+| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, pnpm, Playwright, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
 | Search path sharing | workload-dependent | Enabled by default: API search records and recognized native shell searches share consecutive paths; pure path lists from commands or APIs share a directory prefix, retaining every received path and byte. File reads skip the path-list strategy. Disable with `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` or SDK `search_path_sharing_enabled=False` |
 | Git Diff context cropping | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; preserves all changed lines, reduces context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
 | Mixed-content region compression | workload-dependent | Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |

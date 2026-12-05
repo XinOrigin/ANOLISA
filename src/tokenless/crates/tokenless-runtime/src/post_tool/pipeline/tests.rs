@@ -1807,3 +1807,182 @@ fn triple_arbitration_rejects_utf8_byte_expansion_even_when_chars_and_tokens_dro
         super::super::arbitration::Verdict::Reject(Disposition::NoSavings)
     );
 }
+
+#[test]
+fn playwright_passing_suite_compacts_and_restores_via_stash() {
+    let mut input = String::from("Running 45 tests using 4 workers\n\n");
+    let browsers = ["chromium", "firefox", "webkit"];
+    for i in 1..=45 {
+        let browser = browsers[(i - 1) % browsers.len()];
+        input.push_str(&format!(
+            "  ✓  {i:>2} [{browser}] › tests/suite_{i:02}.spec.ts:{}:5 › renders dashboard state {i:02} (1.1s)\n",
+            10 + i * 2
+        ));
+    }
+    input.push_str("\n  45 passed (15.8s)\n");
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let req = request(&input);
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::BuildLogReduction]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(run.response.stash_keys.len(), 1);
+    assert!(
+        run.response
+            .output
+            .contains("41 passing test lines omitted.")
+    );
+    assert!(run.response.output.contains("45 passed (15.8s)"));
+    let savings_pct =
+        (run.response.before_tokens - run.response.after_tokens) * 100 / run.response.before_tokens;
+    assert!(
+        savings_pct >= 75,
+        "expected >= 75% savings, got {savings_pct}% ({} -> {})",
+        run.response.before_tokens,
+        run.response.after_tokens
+    );
+
+    let key = &run.response.stash_keys[0];
+    let payload = concrete.retrieve(key).unwrap().unwrap();
+    let marker_line = run
+        .response
+        .output
+        .lines()
+        .find(|line| line.contains(key))
+        .unwrap();
+    let restored = run
+        .response
+        .output
+        .replace(&format!("{marker_line}\n"), &payload);
+    assert_eq!(restored, input);
+}
+
+#[test]
+fn playwright_failed_suite_passes_fact_guard_with_zero_violations() {
+    let mut input = String::from("Running 40 tests using 4 workers\n\n");
+    for i in 1..=18 {
+        if i == 9 {
+            input.push_str(&format!(
+                "  ✓  {i:>2} [chromium] › tests/log_view.spec.ts:28:5 › renders --- FAIL: TestBadge in preview (0.7s)\n"
+            ));
+        } else {
+            input.push_str(&format!(
+                "  ✓  {i:>2} [chromium] › tests/auth_{i:02}.spec.ts:{}:5 › validates session route {i:02} (0.9s)\n",
+                10 + i * 2
+            ));
+        }
+    }
+    input.push_str(
+        "  ✘  19 [firefox] › tests/pay.spec.ts:44:7 › checkout confirms order (5.2s)\n\
+         \x20 °  20 [webkit] › tests/flaky.spec.ts:8:3 › dashboard loads charts (3.1s)\n",
+    );
+    for i in 21..=40 {
+        input.push_str(&format!(
+            "  ✓  {i:>2} [webkit] › tests/nav_{i:02}.spec.ts:{}:5 › navigates settings tab {i:02} (0.6s)\n",
+            10 + i * 2
+        ));
+    }
+    input.push_str(
+        "\n\
+         \x20 1) [firefox] › tests/pay.spec.ts:44:7 › checkout confirms order ───────────────────────\n\
+         \n\
+         \x20   Error: expect(locator).toBeVisible() failed\n\
+         \x20   Expected: visible\n\
+         \x20   Received: <element(s) not found>\n\
+         \x20   Call log:\n\
+         \x20     - waiting for getByRole('heading', { name: 'Order Confirmed' })\n\
+         \x20       at /workspace/tests/pay.spec.ts:44:25\n\
+         \x20   Retry #1 ────────────────────────────────────────────────────────────────────────────\n\
+         \x20   attachment #1: screenshot (image/png)\n\
+         \x20   Error Context: test-results/pay-checkout-confirms-order-firefox/error-context.md\n\
+         \n\
+         \x20 1 failed\n\
+         \x20 1 flaky\n\
+         \x20 38 passed (14.2s)\n",
+    );
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&input);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.fact_guard_violation, None);
+    assert!(!run.response.stash_keys.is_empty());
+    let savings_pct =
+        (run.response.before_tokens - run.response.after_tokens) * 100 / run.response.before_tokens;
+    assert!(
+        savings_pct >= 30,
+        "expected >= 30% savings, got {savings_pct}% ({} -> {})",
+        run.response.before_tokens,
+        run.response.after_tokens
+    );
+    for marker in [
+        "--- FAIL: TestBadge",
+        "tests/pay.spec.ts:44:7",
+        "tests/flaky.spec.ts:8:3",
+        "Error: expect(locator).toBeVisible() failed",
+        "Expected: visible",
+        "Received: <element(s) not found>",
+        "Call log:",
+        "at /workspace/tests/pay.spec.ts:44:25",
+        "Retry #1",
+        "attachment #1: screenshot (image/png)",
+        "Error Context:",
+        "1 failed",
+        "1 flaky",
+        "38 passed (14.2s)",
+    ] {
+        assert!(
+            run.response.output.contains(marker),
+            "missing diagnostic marker `{marker}` in:\n{}",
+            run.response.output
+        );
+    }
+}
+
+#[test]
+fn playwright_fenced_and_crlf_file_reads_pass_through_unchanged() {
+    let mut failing_pw = String::from("Running 12 tests using 2 workers\n\n");
+    for i in 1..=10 {
+        failing_pw.push_str(&format!(
+            "  ✓  {i:>2} [chromium] › tests/ok_{i:02}.spec.ts:{}:5 › renders view {i:02} (0.4s)\n",
+            10 + i
+        ));
+    }
+    failing_pw.push_str(
+        "  ✘  11 [chromium] › tests/fail.spec.ts:30:5 › fails login (1.2s)\n\
+         \x20 1) [chromium] › tests/fail.spec.ts:30:5 › fails login\n\
+         \x20   Error: expect(page).toHaveURL() failed\n\
+         \x20 1 failed\n\
+         \x20 10 passed (5.2s)\n",
+    );
+
+    let fenced_backticks = format!("```text\n{failing_pw}```\n");
+    let fenced_tildes = format!("~~~text\n{failing_pw}~~~\n");
+    let crlf_failing = failing_pw.replace('\n', "\r\n");
+
+    for input in [fenced_backticks, fenced_tildes, crlf_failing] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&input);
+        req.content_origin = ContentOrigin::FileRead;
+        req.status = ToolResultStatus::Success;
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Passthrough);
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}

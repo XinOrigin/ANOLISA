@@ -24,6 +24,7 @@ pub(crate) fn generic_progress_template(line: &str) -> Option<String> {
         || super::maven::is_download_line(trimmed)
         || super::gradle::is_task_line(trimmed)
         || super::ctest::is_ctest_line(trimmed)
+        || super::playwright::is_playwright_test_row(trimmed)
     {
         return None;
     }

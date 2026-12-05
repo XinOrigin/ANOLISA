@@ -58,7 +58,7 @@ compress_value(value, depth)
 
 ### Build Log 领域
 
-`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、pnpm、Go、Make/C，
+`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、pnpm、Playwright、Go、Make/C，
 以及具有明确 Shell 边界、带编号进度词和稳定重复模板的通用日志。检测只采样首尾各 100 行、
 每端最多 32 KiB，不依赖请求中的 command；证据不足时透传。pnpm 需要完整完成行加配套进度、
 完整通知或依赖区段，或者至少三条完整进度加 `Packages:` 行；孤立关键词、加号或框线不足以识别。
@@ -94,7 +94,14 @@ pnpm 只处理完整 LF 记录。CRLF、裸 CR、TAB、OSC、光标控制或残�
 其他方言仍保护 Diagnostic、Summary、Phase、Unknown 以及 Python、JavaScript、Java、Rust、Go
 和 .NET Stack Trace。Cargo 编译及成功测试进度、pytest verbose/quiet 进度、unittest/Django
 以 `... ok` 结束的单行测试记录可缩减；失败、跳过、测试汇总、数据库准备、多行描述、npm Warning
-与 Make 目录边界保持可见。不会为了压缩而修改命令参数或宿主成功/失败状态。
+与 Make 目录边界保持可见。Playwright 将 `TestStream` 中带或不带 `[project]` 标签的通过行
+（`✓`/`ok`）与跳过行（`-`）统一映射为 `RoutineFamily::PlaywrightPass`，并在连续至少 9 行时
+通过 Stash 省略中间部分（仅 `retrievable`；无 Stash 或 `recovery: none` 时保持 0 节省且零写入）：
+含 `(retry #<digits>)` 的通过/跳过行提升为 `Flaky`/`Diagnostic`，`FailureDetail`（`1) ...`、
+`Retry #`、`Call log:`、`attachment #`、`Error Context:`）与 `Summary` 尾注原样保留，`>4096B`
+超长行与非 SGR 控制字符仅在局部隔离；Markdown 代码围栏与 CRLF 输出保持原样；`DiagnosticFailure`
+下守卫全部 `FactInvariantGuard` 锚点，超过 24 块的运行遵守下方共享的 `Top-24` 单次上限。
+不会为了压缩而修改命令参数或宿主成功/失败状态。
 
 遗漏区间按净节省 Token 与字节排序，单次最多保留净收益最高的 **Top-24** 段（`MAX_OMISSION_BLOCKS = 24`）；单行超过 `64 KiB` 时仅关闭当前活动作用域而不中止整份日志的其余段落。每个保留的遗漏区间在计入真实恢复提示后必须同时减少字符、UTF-8 字节与估算 Token，不用布局收益补贴省略开销。无 Stash 或 `recovery: none` 时仍可返回布局候选且零写入。
 省略不划算或写入失败时，压缩器返回布局候选及全部 tentative writes/错误计数；但 Runtime 入口

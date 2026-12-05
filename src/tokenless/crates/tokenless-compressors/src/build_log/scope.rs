@@ -293,6 +293,30 @@ fn unfenced_runs(segment: &[String]) -> Unfenced<'_> {
     }
 }
 
+/// Returns unfenced lines from a bounded head-and-tail sample, keeping `\0` gap fence safety.
+pub(super) fn unfenced_sample_lines(sample: &[String]) -> Vec<&str> {
+    let (head, tail) = match sample.iter().position(|line| line == "\0") {
+        Some(gap) => (&sample[..gap], Some(&sample[gap + 1..])),
+        None => (sample, None),
+    };
+    let head_fences = unfenced_runs(head);
+    let mut lines: Vec<&str> = head_fences
+        .runs
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    if let Some(tail) = tail
+        && !head_fences.unclosed
+    {
+        let tail_fences = unfenced_runs(tail);
+        if !tail_fences.saw_fence {
+            lines.extend(tail_fences.runs.into_iter().flatten().map(String::as_str));
+        }
+    }
+    lines
+}
+
 fn reopen_anchor(lines: &[&str], index: usize, is_row: impl Fn(&str) -> bool) -> bool {
     complete(lines[index]).is_some_and(&is_row)
         && lines

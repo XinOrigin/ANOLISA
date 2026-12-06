@@ -46,6 +46,7 @@
 
 ### 安全
 - **alinux-cve-query** — 查询 Alibaba Cloud Linux CVE 漏洞信息
+- **tls-cert-admin** — X.509/TLS 证书运维管理（过期与 notBefore 审计、SAN 与证书链校验、密钥匹配与权限检查、在线端点诊断、ACME 续期预检）
 
 ### 其他
 - **anolisa-guide** — ANOLISA 各组件使用、配置与计费指南

@@ -104,6 +104,10 @@ name = "alinux-cve-query"
 source = "{datadir}/skills/alinux-cve-query/"
 
 [[adapters.openclaw.skills]]
+name = "tls-cert-admin"
+source = "{datadir}/skills/tls-cert-admin/"
+
+[[adapters.openclaw.skills]]
 name = "alinux-admin"
 source = "{datadir}/skills/alinux-admin/"
 
@@ -209,6 +213,10 @@ source = "{datadir}/skills/cosh-guide/"
 [[adapters.hermes.skills]]
 name = "alinux-cve-query"
 source = "{datadir}/skills/alinux-cve-query/"
+
+[[adapters.hermes.skills]]
+name = "tls-cert-admin"
+source = "{datadir}/skills/tls-cert-admin/"
 
 [[adapters.hermes.skills]]
 name = "alinux-admin"

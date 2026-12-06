@@ -46,6 +46,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 
 ### Security
 - **alinux-cve-query** — Query Alibaba Cloud Linux CVE vulnerability info
+- **tls-cert-admin** — X.509/TLS certificate operational administration (expiry and notBefore audits, SAN and chain verification, key-match and permission checks, live endpoint diagnostics, ACME renewal preflight)
 
 ### Others
 - **anolisa-guide** — ANOLISA components usage, configuration, and billing guide

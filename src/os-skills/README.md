@@ -32,6 +32,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 - **backup-restore** — System backup and restore
 - **ktuner** — Kernel parameter auto-tuning (analyze, apply, rollback)
 - **storage-resize** — Alibaba Cloud disk expansion (XFS/EXT4/Btrfs)
+- **systemd-admin** — Single-host systemd service administration (unit diagnostics, failed units and restart loops, timers, bounded journalctl triage, unit verification, cgroup OOM checks)
 
 ### DevOps
 - **docker-admin** — Single-host Docker/Podman runtime administration (diagnostics, logs, safe cleanup, compose lifecycle)

@@ -32,6 +32,7 @@
 - **backup-restore** — 系统备份与恢复
 - **ktuner** — 内核参数自动调优（分析、应用、回滚）
 - **storage-resize** — 阿里云磁盘扩容（XFS/EXT4/Btrfs）
+- **systemd-admin** — 单机 systemd 服务管理（单元健康诊断、失败与重启循环排查、定时器、有界 journalctl 日志、单元校验与 cgroup OOM 检查）
 
 ### 开发运维
 - **docker-admin** — 单机 Docker/Podman 容器运行时管理（诊断、日志、安全清理、compose 生命周期）

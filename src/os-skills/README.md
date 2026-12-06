@@ -35,6 +35,7 @@ A curated collection of operational skills for AI Agents, covering system admini
 
 ### DevOps
 - **docker-admin** — Single-host Docker/Podman runtime administration (diagnostics, logs, safe cleanup, compose lifecycle)
+- **k8s-admin** — Kubernetes cluster administration via kubectl (node and pod triage, events, workloads, PVCs, bounded logs, safe rollout preflight)
 - **kernel-dev** — ALinux 4 kernel development automation (SRPM & upstream)
 - **mysql-admin** — MySQL/MariaDB instance administration (processlist and lock diagnostics, slow query and index audit, backup governance, replication health)
 - **redis-admin** — Redis/Valkey instance administration (diagnostics, memory and eviction, persistence and fork health, read-only replication)

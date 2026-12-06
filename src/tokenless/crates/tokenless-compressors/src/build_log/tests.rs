@@ -1,5 +1,6 @@
 use super::*;
 
+mod dotnet;
 mod pnpm;
 
 use std::sync::Arc;
@@ -768,6 +769,7 @@ fn build_steps_respects_diagnostic_mask_and_retains_protected_ranges() {
         DetectedRoute::Stage1(Stage1Selection::BuildSteps),
         &lines,
         &diagnostic_mask,
+        BuildLogMode::Success,
     );
     assert_eq!(plan.layouts.len(), 2);
     assert_eq!((plan.layouts[0].start, plan.layouts[0].end), (0, 4));
@@ -779,6 +781,7 @@ fn build_steps_respects_diagnostic_mask_and_retains_protected_ranges() {
         DetectedRoute::Stage1(Stage1Selection::BuildSteps),
         &lines,
         &masked_diag,
+        BuildLogMode::Success,
     );
     assert_eq!(masked_plan.layouts.len(), 1);
     assert_eq!(

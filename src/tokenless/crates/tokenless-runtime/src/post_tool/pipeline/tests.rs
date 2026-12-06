@@ -1807,3 +1807,161 @@ fn triple_arbitration_rejects_utf8_byte_expansion_even_when_chars_and_tokens_dro
         super::super::arbitration::Verdict::Reject(Disposition::NoSavings)
     );
 }
+
+#[test]
+fn dotnet_command_and_file_read_route_and_respect_fences_and_crlf() {
+    let mut passing = String::from(concat!(
+        "$ dotnet test src/Payments.Tests --verbosity normal\n",
+        "  Determining projects to restore...\n",
+        "  All projects are up-to-date for restore.\n",
+        "  Payments.Tests -> /work/Payments.Tests/bin/Debug/net8.0/Payments.Tests.dll\n",
+        "Test run for /work/Payments.Tests/bin/Debug/net8.0/Payments.Tests.dll (.NETCoreApp,Version=v8.0)\n",
+        "VSTest version 17.10.0 (x64)\n",
+        "\n",
+        "Starting test execution, please wait...\n",
+        "A total of 1 test files matched the specified pattern.\n",
+    ));
+    for idx in 1..=45 {
+        passing.push_str(&format!(
+            "  Passed Payments.Tests.LedgerSuite.Processes_Settlement_Case_{idx:02} [8 ms]\n"
+        ));
+    }
+    passing.push_str(
+        "\nPassed!  - Failed:     0, Passed:    45, Skipped:     0, Total:    45, Duration: 360 ms - Payments.Tests.dll (net8.0)\n",
+    );
+
+    for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&passing);
+        req.content_origin = origin;
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied, "{origin:?}");
+        assert_eq!(
+            run.response.content_type,
+            Some(ContentType::BuildLog),
+            "{origin:?}"
+        );
+        assert_eq!(
+            run.operations,
+            [AppliedOperation::BuildLogReduction],
+            "{origin:?}"
+        );
+        assert_eq!(run.fact_guard_violation, None, "{origin:?}");
+        assert_eq!(run.response.stash_keys.len(), 1, "{origin:?}");
+        let savings_pct = (run.response.before_tokens - run.response.after_tokens) * 100
+            / run.response.before_tokens;
+        assert!(
+            savings_pct >= 65,
+            "{origin:?}: expected >=65% savings, got {savings_pct}% ({} -> {})",
+            run.response.before_tokens,
+            run.response.after_tokens
+        );
+    }
+
+    // Markdown-fenced and CRLF dotnet outputs via FileRead pass through untouched with 0 Stash writes.
+    let fenced = format!("## CI Log\n```text\n{passing}```\n");
+    let crlf = passing.replace('\n', "\r\n");
+    for (label, content) in [("fenced", fenced), ("crlf", crlf)] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&content);
+        req.content_origin = ContentOrigin::FileRead;
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.output, content, "{label}");
+        assert!(run.operations.is_empty(), "{label}");
+        assert!(run.response.stash_keys.is_empty(), "{label}");
+        assert_eq!(concrete.len(), 0, "{label}");
+    }
+}
+
+#[test]
+fn dotnet_error_exit_preserves_diagnostics_and_passes_fact_guard() {
+    let mut failing = String::from(concat!(
+        "$ dotnet test src/Orders.Tests --verbosity normal\n",
+        "  Determining projects to restore...\n",
+        "  All projects are up-to-date for restore.\n",
+        "  Orders.Tests -> /work/Orders.Tests/bin/Debug/net8.0/Orders.Tests.dll\n",
+        "Test run for /work/Orders.Tests/bin/Debug/net8.0/Orders.Tests.dll (.NETCoreApp,Version=v8.0)\n",
+        "VSTest version 17.10.0 (x64)\n",
+        "\n",
+        "Starting test execution, please wait...\n",
+        "A total of 1 test files matched the specified pattern.\n",
+    ));
+    for idx in 1..=10 {
+        failing.push_str(&format!(
+            "  Passed Orders.Tests.PricingSuite.Computes_Discount_Tier_{idx:02} [5 ms]\n"
+        ));
+    }
+    failing.push_str(
+        "  Passed Orders.Tests.ErrorSuite.Rejects_Bad_Location(path: \"src/Pricing.cs:42\") [4 ms]\n",
+    );
+    for idx in 11..=20 {
+        failing.push_str(&format!(
+            "  Passed Orders.Tests.PricingSuite.Computes_Discount_Tier_{idx:02} [5 ms]\n"
+        ));
+    }
+    failing.push_str(concat!(
+        "  Failed Orders.Tests.CheckoutSuite.Rejects_Negative_Quantity [19 ms]\n",
+        "  Error Message:\n",
+        "   Assert.Throws() Failure: Expected ArgumentOutOfRangeException\n",
+        "\n",
+        "Expected: typeof(System.ArgumentOutOfRangeException)\n",
+        "Actual:   (No exception was thrown)\n",
+        "  Stack Trace:\n",
+        "     at Orders.Tests.CheckoutSuite.Rejects_Negative_Quantity() in /work/src/Checkout.cs:line 77\n",
+        "     at src/Checkout.cs:77:13\n",
+    ));
+    for idx in 22..=38 {
+        failing.push_str(&format!(
+            "  Passed Orders.Tests.ShippingSuite.Calculates_Zone_Rate_{idx:02} [4 ms]\n"
+        ));
+    }
+    failing.push_str(concat!(
+        "  Failed Orders.Tests.WorkerSuite.Flushes_Stderr_On_Abort [23 ms]\n",
+        "  Standard Error Messages:\n",
+        "   [stderr] worker disconnected unexpectedly\n",
+        "\n",
+        "   [stderr] graceful shutdown timed out\n",
+        "\n",
+        "Failed!  - Failed:     2, Passed:    38, Skipped:     0, Total:    40, Duration: 610 ms - Orders.Tests.dll (net8.0)\n",
+    ));
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&failing);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.operations, [AppliedOperation::BuildLogReduction]);
+    assert_eq!(run.fact_guard_violation, None);
+    assert!(!run.response.stash_keys.is_empty());
+
+    let savings_pct =
+        (run.response.before_tokens - run.response.after_tokens) * 100 / run.response.before_tokens;
+    assert!(
+        savings_pct >= 30,
+        "expected >=30% savings on failing dotnet pipeline fixture, got {savings_pct}% ({} -> {})",
+        run.response.before_tokens,
+        run.response.after_tokens
+    );
+
+    for required in [
+        "  Passed Orders.Tests.ErrorSuite.Rejects_Bad_Location(path: \"src/Pricing.cs:42\") [4 ms]",
+        "  Failed Orders.Tests.CheckoutSuite.Rejects_Negative_Quantity [19 ms]",
+        "Expected: typeof(System.ArgumentOutOfRangeException)",
+        "at Orders.Tests.CheckoutSuite.Rejects_Negative_Quantity() in /work/src/Checkout.cs:line 77",
+        "at src/Checkout.cs:77:13",
+        "[stderr] worker disconnected unexpectedly",
+        "[stderr] graceful shutdown timed out",
+        "Failed!  - Failed:     2, Passed:    38, Skipped:     0, Total:    40",
+    ] {
+        assert!(
+            run.response.output.contains(required),
+            "missing required diagnostic `{required}` in:\n{}",
+            run.response.output
+        );
+    }
+}

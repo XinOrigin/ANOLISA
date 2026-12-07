@@ -70,18 +70,28 @@ def process_result(value: object) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def result_status(status: str, is_error: bool, process: dict | None) -> str:
-    status = str(status).lower()
-    if status in {"interrupted", "denied"}:
-        return status
-    if is_error or (
-        process is not None
-        and (
-            process.get("error") is not None
-            or process.get("exit_code") not in (None, 0)
-            or process.get("exitCode") not in (None, 0)
-        )
-    ):
+def _valid_exit_code(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def result_status(
+    status: str | None,
+    is_error: bool,
+    process: dict | None,
+    *,
+    data: dict | None = None,
+    exit_code: int | None = None,
+) -> str:
+    """Normalize a host tool status using explicit flags and integer exit codes."""
+    normalized = str(status).lower() if status is not None else ""
+    if normalized in {"interrupted", "denied", "error"}:
+        return normalized
+    if is_error or (isinstance(process, dict) and process.get("error") is not None):
+        return "error"
+    resolved_exit_code = _valid_exit_code(exit_code)
+    if resolved_exit_code is None:
+        resolved_exit_code = extract_exit_code(process, data)
+    if resolved_exit_code is not None and resolved_exit_code != 0:
         return "error"
     return "success"
 
@@ -96,8 +106,8 @@ def extract_exit_code(envelope: object, data: dict | None = None) -> int | None:
         if not isinstance(source, dict):
             continue
         for key in ("exit_code", "exitCode", "returncode", "return_code"):
-            value = source.get(key)
-            if isinstance(value, int) and not isinstance(value, bool):
+            value = _valid_exit_code(source.get(key))
+            if value is not None:
                 return value
     return None
 

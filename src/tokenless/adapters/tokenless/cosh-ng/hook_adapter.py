@@ -18,6 +18,7 @@ from hook_utils import (
 from result_utils import (
     ToolResult,
     content_origin,
+    extract_exit_code,
     process_result,
     result_status,
     select_text_field,
@@ -108,16 +109,19 @@ def response(data: dict) -> ToolResult:
     tool = data.get("tool_name", "unknown")
     raw = data.get("tool_response", "")
     value = raw
+    wrapper: dict | None = None
     if isinstance(raw, dict):
+        wrapper = raw
         visible = raw.get("llmContent")
         if visible is None:
             visible = raw.get("returnDisplay")
         if visible is not None:
             value = visible
     elif isinstance(raw, str):
-        wrapper = try_parse_json(raw)
-        if isinstance(wrapper, dict) and wrapper.get("llmContent") is not None:
-            value = wrapper["llmContent"]
+        parsed_wrapper = try_parse_json(raw)
+        if isinstance(parsed_wrapper, dict) and parsed_wrapper.get("llmContent") is not None:
+            wrapper = parsed_wrapper
+            value = parsed_wrapper["llmContent"]
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
@@ -147,11 +151,19 @@ def response(data: dict) -> ToolResult:
         if origin == "command_output" and isinstance(arguments, dict)
         else None
     )
+    is_shell = tool in SHELL_TOOLS
+    process = process_result(value) if is_shell else None
+    exit_code = None
+    if is_shell:
+        exit_code = extract_exit_code(process, None)
+        if exit_code is None:
+            exit_code = extract_exit_code(wrapper, data)
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
         or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        process,
+        exit_code=exit_code,
     )
     return ToolResult(
         value,
@@ -162,6 +174,7 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         True,
+        exit_code=exit_code,
     )
 
 

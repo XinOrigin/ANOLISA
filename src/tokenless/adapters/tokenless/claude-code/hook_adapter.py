@@ -19,6 +19,7 @@ from hook_utils import (
 from result_utils import (
     ToolResult,
     content_origin,
+    extract_exit_code,
     process_result,
     result_status,
     select_text_field,
@@ -173,11 +174,15 @@ def response(data: dict) -> ToolResult:
         if origin == "command_output" and isinstance(arguments, dict)
         else None
     )
+    is_shell = tool in SHELL_TOOLS
+    process = process_result(value) if is_shell else None
+    exit_code = extract_exit_code(process, data) if is_shell else None
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
         or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        process,
+        exit_code=exit_code,
     )
     return ToolResult(
         value,
@@ -188,6 +193,7 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         field is not None or not isinstance(raw, (dict, list)),
+        exit_code=exit_code,
     )
 
 

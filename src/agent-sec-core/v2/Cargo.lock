@@ -143,6 +143,7 @@ dependencies = [
  "asc-agentsight-protocol",
  "asc-policy-target-contracts",
  "asc-policy-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

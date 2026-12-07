@@ -579,3 +579,76 @@ fn byte_budget_exhausted_rejects_new_flow_before_insert() {
         before.connection_cache_bytes
     );
 }
+
+#[test]
+fn byte_budget_full_rejects_unmatched_pending_response_without_evicting_active_sse() {
+    for compact in [false, true] {
+        for sse in [false, true] {
+            let mut http = HttpConnectionAggregator::with_capacity(2);
+            http.set_compact_sse(compact);
+            let body = vec![b'x'; 4096];
+            http.process_request(request(1, &body));
+            http.process_response(ParsedResponse {
+                version: 11,
+                status_code: 200,
+                reason: "OK".into(),
+                headers: HashMap::from([("content-type".into(), "text/event-stream".into())]),
+                body_offset: 0,
+                body_len: 0,
+                source_event: source(1, 0, b""),
+            });
+            let budget = http.metrics().connection_cache_bytes;
+            assert!(budget > 0, "active fixture must retain payload bytes");
+            // Leave 1 byte of headroom so admission reaches `insert()` and
+            // relies on the post-insert `new_flow` self-rejection guard.
+            http.bytes_budget = budget + 1;
+            let before = http.metrics();
+
+            let payload = if sse {
+                b"data: {\"delta\":\"oversized\"}\n\n".as_slice()
+            } else {
+                b"partial-body".as_slice()
+            };
+            let response_headers = if sse {
+                HashMap::from([("content-type".into(), "text/event-stream".into())])
+            } else {
+                HashMap::from([("content-length".into(), "1024".into())])
+            };
+            assert!(
+                http.process_response(ParsedResponse {
+                    version: 11,
+                    status_code: 200,
+                    reason: "OK".into(),
+                    headers: response_headers,
+                    body_offset: 0,
+                    body_len: payload.len(),
+                    source_event: source(2, 0, payload),
+                })
+                .is_none()
+            );
+
+            assert!(matches!(
+                &http.take_ready()[..],
+                [AggregatedResult::Abandoned {
+                    reason: RemoveReason::CapacityRejected,
+                    partial,
+                }] if matches!(
+                    partial.as_ref(),
+                    AggregatedResult::ResponseOnly { connection_id, .. } if connection_id.ssl_ptr == 2
+                )
+            ));
+            assert_eq!(http.active_connections(), 1);
+            assert!(http.is_sse_active(&ConnectionId::from_ssl_event(&source(1, 0, b""))));
+            assert!(matches!(
+                http.retired_sse
+                    .peek(&ConnectionId::from_ssl_event(&source(2, 0, b""))),
+                Some((_, RemoveReason::CapacityRejected))
+            ));
+            assert_eq!(http.metrics().eviction_count, before.eviction_count);
+            assert_eq!(
+                http.metrics().connection_cache_bytes,
+                before.connection_cache_bytes
+            );
+        }
+    }
+}

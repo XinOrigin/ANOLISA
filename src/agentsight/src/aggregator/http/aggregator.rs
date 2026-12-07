@@ -936,7 +936,11 @@ impl HttpConnectionAggregator {
             );
             return None;
         }
-        self.touch(&connection_id);
+        // Defer touching an unmatched (`Idle`) response until `insert()` so
+        // `new_flow` stays true for the post-insert byte-budget rejection guard.
+        if !matches!(state, ConnectionState::Idle) {
+            self.touch(&connection_id);
+        }
 
         match state {
             ConnectionState::RequestBodyPending {

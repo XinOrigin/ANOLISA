@@ -408,6 +408,12 @@ impl SandboxBackend for DockerBackend {
     fn execute_bound(&self, spec: &ExecutionSpec) -> Result<ExecutionResult, PepError> {
         self.run(spec).map_err(PepError::from)
     }
+
+    fn preflight(&self, spec: &ExecutionSpec) -> Result<(), PepError> {
+        Self::validate_sources(spec)?;
+        translate::translate(spec, &self.config, "asc-sandbox-preflight")?;
+        Ok(())
+    }
 }
 
 // Docker expands the file to JSON; compare the full policy, not permissive heuristics.
@@ -454,6 +460,7 @@ fn diagnostic(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asc_sandbox_types::{FileRight, FilesystemRule, RuleEffect};
 
     #[test]
     fn backend_is_object_safe() {
@@ -487,5 +494,80 @@ mod tests {
             error.to_string().contains("docker CLI not found"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn preflight_rejects_unexpressible_or_missing_docker_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let secret = work.join("secret");
+        let missing = dir.path().join("missing");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&secret).unwrap();
+        let backend = DockerBackend::new(DockerConfig {
+            cli: "/usr/bin/true".into(),
+            host: "unix:///var/run/docker.sock".into(),
+            guard: None,
+            image: "agent:1.0".into(),
+            memory: None,
+            cpus: None,
+            pids_limit: None,
+        })
+        .unwrap();
+        let value = serde_json::json!({
+            "version": 1,
+            "launch": {
+                "program": "/usr/bin/python3",
+                "resolved_program": "/usr/bin/python3",
+                "args": [],
+                "cwd": work,
+                "env": {}
+            },
+            "permissions": {
+                "version": 1,
+                "filesystem": {
+                    "default": "deny",
+                    "rules": [{"effect": "allow", "path": work, "rights": ["read"]}]
+                },
+                "execution": {"deny_paths": []},
+                "network": {"mode": "off"}
+            },
+            "path_facts": []
+        });
+        let mut spec: ExecutionSpec = serde_json::from_value(value).unwrap();
+        SandboxBackend::preflight(&backend, &spec).unwrap();
+
+        let with_rule = |effect, path: &Path| {
+            let mut case = spec.clone();
+            let rule = FilesystemRule {
+                effect,
+                path: path.to_str().unwrap().into(),
+                rights: vec![FileRight::Read],
+                excluded_paths: Vec::new(),
+            };
+            case.permissions.filesystem.rules.push(rule);
+            case
+        };
+        let mut cases = vec![
+            (with_rule(RuleEffect::Allow, &missing), "bind source"),
+            (with_rule(RuleEffect::Deny, &secret), "deny"),
+        ];
+        for name in ["bad,dir", "bad\"dir", "bad\ndir"] {
+            let csv_unsafe = work.join(name);
+            fs::create_dir(&csv_unsafe).unwrap();
+            let case = with_rule(RuleEffect::Allow, &csv_unsafe);
+            cases.push((case, "bind mount"));
+        }
+        spec.permissions.execution.deny_paths = vec![work.to_str().unwrap().into()];
+        cases.push((spec, "noexec"));
+
+        for (case, fragment) in cases {
+            let error = SandboxBackend::preflight(&backend, &case).unwrap_err();
+            assert!(
+                matches!(error, PepError::Unsupported(_)),
+                "{fragment}: {error}"
+            );
+            assert!(error.to_string().contains(fragment), "{fragment}: {error}");
+        }
     }
 }

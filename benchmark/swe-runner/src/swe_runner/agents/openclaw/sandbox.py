@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shutil
+import stat
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -385,11 +388,19 @@ class OpenClawSandboxManager:
         self._check_agent_config(spec)
 
     def remove_agent_containers(self, agent_id: str) -> None:
-        run_command(
-            [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
-            check=True,
-            timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
-        )
+        try:
+            run_command(
+                [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
+                check=True,
+                timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
+            )
+        except BaseException:
+            try:
+                self.remove_stale_agent_containers(agent_id)
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    logger.exception("OPENCLAW_STALE_SANDBOX_CLEANUP_FAILED agent_id=%s", agent_id)
+            raise
         self.remove_stale_agent_containers(agent_id)
 
     def remove_stale_agent_containers(self, agent_id: str) -> None:
@@ -478,10 +489,34 @@ class OpenClawSandboxManager:
         }
 
     def _write_config(self, config: dict[str, object]) -> None:
+        payload = json.dumps(config, indent=2)
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self._config_path.with_suffix(f"{self._config_path.suffix}.tmp")
-        temp_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        temp_path.replace(self._config_path)
+        existing_mode: int | None = None
+        with contextlib.suppress(OSError):
+            existing_mode = stat.S_IMODE(self._config_path.stat().st_mode)
+        temp_path: Path | None = None
+        fd: int | None = None
+        try:
+            fd, temp_name = tempfile.mkstemp(
+                dir=self._config_path.parent,
+                prefix=f".{self._config_path.name}.",
+                suffix=".tmp",
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
+                fd = None
+                temp_file.write(payload)
+            if existing_mode is not None:
+                temp_path.chmod(existing_mode)
+            temp_path.replace(self._config_path)
+        except BaseException:
+            if fd is not None:
+                with contextlib.suppress(BaseException):
+                    os.close(fd)
+            if temp_path is not None:
+                with contextlib.suppress(BaseException):
+                    temp_path.unlink(missing_ok=True)
+            raise
 
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
         result = run_command(

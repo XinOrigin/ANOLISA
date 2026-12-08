@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -48,9 +50,22 @@ def _safe_profile_component(value: str) -> str:
     return safe or "instance"
 
 
+def _canonical_slot_path(path: Path) -> Path:
+    return path.parent.resolve(strict=False) / path.name
+
+
+def _symlink_matches_slot(link_path: Path, profile_dir: Path) -> bool:
+    if not link_path.is_symlink():
+        return False
+    raw_target = Path(os.readlink(link_path))
+    target = raw_target if raw_target.is_absolute() else link_path.parent.resolve(strict=False) / raw_target
+    normalized = Path(os.path.normpath(os.fspath(target)))
+    return _canonical_slot_path(normalized) == _canonical_slot_path(profile_dir)
+
+
 def _profile_name(instance_id: str, profile_dir: Path) -> str:
     safe_instance = _safe_profile_component(instance_id)
-    digest = hashlib.sha256(str(profile_dir.resolve()).encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(str(_canonical_slot_path(profile_dir)).encode("utf-8")).hexdigest()[:8]
     return f"swebench-{safe_instance[:48]}-{digest}"
 
 
@@ -92,9 +107,7 @@ class OpenClawCaseProfileManager:
 
     def cleanup_link(self, profile: OpenClawCaseProfile) -> None:
         link_path = profile.link_path
-        if not link_path.is_symlink():
-            return
-        if link_path.resolve(strict=False) != profile.directory.resolve(strict=False):
+        if not _symlink_matches_slot(link_path, profile.directory):
             return
         link_path.unlink()
         logger.info("OPENCLAW_PROFILE_LINK_REMOVED profile=%s link=%s", profile.name, link_path)
@@ -112,29 +125,46 @@ class OpenClawCaseProfileManager:
             staged.mkdir()
             self._copy_base_config(staged / "openclaw.json")
             created_link = self._ensure_profile_link(link_path, profile_dir)
-            if profile_dir.exists():
+            if os.path.lexists(profile_dir):
                 profile_dir.rename(previous)
-            try:
-                staged.rename(profile_dir)
-            except OSError:
-                if previous.exists():
-                    # Retain the only good transcript if rollback itself fails.
-                    keep_backup = True
+            staged.rename(profile_dir)
+        except BaseException:
+            if os.path.lexists(previous):
+                # Retain the only good transcript if rollback itself fails.
+                keep_backup = True
+                try:
                     previous.rename(profile_dir)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.exception(
+                            "OPENCLAW_PROFILE_ROLLBACK_FAILED profile_dir=%s backup=%s",
+                            profile_dir,
+                            previous,
+                        )
+                else:
                     keep_backup = False
-                raise
-        except OSError:
-            if created_link and link_path.is_symlink() and link_path.resolve() == profile_dir.resolve():
-                link_path.unlink()
+            if created_link:
+                try:
+                    if _symlink_matches_slot(link_path, profile_dir):
+                        link_path.unlink()
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.exception(
+                            "OPENCLAW_PROFILE_LINK_ROLLBACK_FAILED link=%s profile_dir=%s",
+                            link_path,
+                            profile_dir,
+                        )
             raise
         finally:
             if keep_backup:
-                logger.error("Could not restore previous OpenClaw profile; recover it from %s", previous)
+                with contextlib.suppress(BaseException):
+                    logger.error("Could not restore previous OpenClaw profile; recover it from %s", previous)
             else:
                 try:
                     shutil.rmtree(scratch)
-                except OSError:
-                    logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
 
     def _copy_base_config(self, target_config_path: Path) -> None:
         source_config_path = resolve_openclaw_config_path(self._base_config_path)
@@ -153,7 +183,7 @@ class OpenClawCaseProfileManager:
 
     def _ensure_profile_link(self, link_path: Path, profile_dir: Path) -> bool:
         if link_path.is_symlink():
-            if link_path.resolve(strict=False) == profile_dir.resolve(strict=False):
+            if _symlink_matches_slot(link_path, profile_dir):
                 return False
             raise AgentEnvironmentError(f"OpenClaw profile link already exists for another target: {link_path}")
         if link_path.exists():

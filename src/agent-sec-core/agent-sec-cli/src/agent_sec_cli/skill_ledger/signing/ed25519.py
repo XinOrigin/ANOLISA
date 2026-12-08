@@ -6,6 +6,7 @@ import logging
 import os
 
 from agent_sec_cli.skill_ledger.errors import (
+    KeyNotFoundError,
     PassphraseError,
     SignatureInvalidError,
 )
@@ -40,6 +41,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 _SALT_LEN = 16
 _IV_LEN = 12
+_GCM_TAG_LEN = 16
+_RAW_SEED_LEN = 32
+_MIN_ENCRYPTED_LEN = _SALT_LEN + _IV_LEN + _GCM_TAG_LEN + _RAW_SEED_LEN
+_ED25519_SIG_LEN = 64
 _SCRYPT_N = 2**17  # 131072
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -73,7 +78,7 @@ def _encrypt_private_key(raw_private: bytes, passphrase: str) -> bytes:
 
 def _decrypt_private_key(encrypted: bytes, passphrase: str) -> bytes:
     """Decrypt the encrypted private key file back to raw Ed25519 seed."""
-    if len(encrypted) < _SALT_LEN + _IV_LEN + 1:
+    if len(encrypted) < _MIN_ENCRYPTED_LEN:
         raise PassphraseError("Encrypted key file is too short — corrupted?")
     salt = encrypted[:_SALT_LEN]
     iv = encrypted[_SALT_LEN : _SALT_LEN + _IV_LEN]
@@ -81,9 +86,29 @@ def _decrypt_private_key(encrypted: bytes, passphrase: str) -> bytes:
     dk = _derive_key(passphrase, salt)
     aesgcm = AESGCM(dk)
     try:
-        return aesgcm.decrypt(iv, ct_with_tag, None)
+        raw = aesgcm.decrypt(iv, ct_with_tag, None)
     except Exception as exc:
         raise PassphraseError("Decryption failed — wrong passphrase?") from exc
+    if len(raw) != _RAW_SEED_LEN:
+        raise PassphraseError("Decrypted key has invalid length")
+    return raw
+
+
+def _decode_signature(signature_b64: str) -> bytes:
+    """Strictly decode a canonical base64 64-byte Ed25519 signature."""
+    if not isinstance(signature_b64, str):
+        raise SignatureInvalidError("Signature must be a base64 string")
+    try:
+        raw_sig = base64.b64decode(signature_b64, validate=True)
+    except Exception as exc:
+        msg = f"Signature is not valid base64: {exc}"
+        raise SignatureInvalidError(msg) from exc
+    if (
+        len(raw_sig) != _ED25519_SIG_LEN
+        or base64.b64encode(raw_sig).decode("ascii") != signature_b64
+    ):
+        raise SignatureInvalidError("Non-canonical 64-byte base64 signature")
+    return raw_sig
 
 
 def compute_fingerprint(public_key_bytes: bytes) -> str:
@@ -150,6 +175,7 @@ class NativeEd25519Backend(SigningBackend):
                 "to add passphrase protection."
             )
 
+        clear_passphrase_cache()
         enc_path = write_key_enc(key_bytes)
         pub_path = write_key_pub(raw_public)
 
@@ -184,6 +210,9 @@ class NativeEd25519Backend(SigningBackend):
         if len(key_data) == self._RAW_SEED_LEN:
             # Unencrypted raw seed — no passphrase needed
             raw_private = key_data
+        elif len(key_data) < _MIN_ENCRYPTED_LEN:
+            clear_passphrase_cache()
+            raise PassphraseError("Encrypted key file is too short")
         else:
             # Encrypted — need passphrase
             passphrase = get_passphrase()
@@ -193,7 +222,13 @@ class NativeEd25519Backend(SigningBackend):
                 clear_passphrase_cache()
                 raise
 
-        self._private_key = Ed25519PrivateKey.from_private_bytes(raw_private)
+        try:
+            private_key = Ed25519PrivateKey.from_private_bytes(raw_private)
+        except ValueError as exc:
+            clear_passphrase_cache()
+            msg = f"Invalid private key material: {exc}"
+            raise PassphraseError(msg) from exc
+        self._private_key = private_key
         return self._private_key
 
     def _ensure_public_key(self) -> Ed25519PublicKey:
@@ -201,7 +236,12 @@ class NativeEd25519Backend(SigningBackend):
             return self._public_key
 
         raw_public = read_key_pub()
-        self._public_key = Ed25519PublicKey.from_public_bytes(raw_public)
+        try:
+            public_key = Ed25519PublicKey.from_public_bytes(raw_public)
+        except ValueError as exc:
+            msg = f"Primary public key is invalid: {exc}"
+            raise SignatureInvalidError(msg) from exc
+        self._public_key = public_key
         return self._public_key
 
     def _ensure_fingerprint(self) -> str:
@@ -232,13 +272,10 @@ class NativeEd25519Backend(SigningBackend):
 
         Tries the primary public key first, then falls back to the keyring.
         """
-        try:
-            raw_sig = base64.b64decode(signature_b64)
-        except Exception as exc:
-            raise SignatureInvalidError(
-                f"Signature is not valid base64: {exc}"
-            ) from exc
+        raw_sig = _decode_signature(signature_b64)
 
+        primary_missing: KeyNotFoundError | None = None
+        primary_error: OSError | None = None
         # Try the primary public key
         try:
             primary_fp = self._ensure_fingerprint()
@@ -246,8 +283,13 @@ class NativeEd25519Backend(SigningBackend):
                 pub = self._ensure_public_key()
                 pub.verify(raw_sig, data)
                 return True
-        except InvalidSignature:
-            raise SignatureInvalidError("Ed25519 signature does not match primary key")
+        except KeyNotFoundError as exc:
+            primary_missing = exc
+        except OSError as exc:
+            primary_error = exc
+        except InvalidSignature as exc:
+            msg = "Ed25519 signature does not match primary key"
+            raise SignatureInvalidError(msg) from exc
 
         # Try keyring keys
         for key_bytes in load_keyring_public_keys():
@@ -258,10 +300,18 @@ class NativeEd25519Backend(SigningBackend):
                 pub = Ed25519PublicKey.from_public_bytes(key_bytes)
                 pub.verify(raw_sig, data)
                 return True
-            except InvalidSignature:
-                raise SignatureInvalidError(
-                    f"Ed25519 signature does not match keyring key {fingerprint}"
-                )
+            except ValueError as exc:
+                msg = f"Keyring public key {fingerprint} is invalid: {exc}"
+                raise SignatureInvalidError(msg) from exc
+            except InvalidSignature as exc:
+                msg = f"Signature does not match keyring key {fingerprint}"
+                raise SignatureInvalidError(msg) from exc
+
+        if primary_missing is not None:
+            raise primary_missing
+        if primary_error is not None:
+            msg = f"Primary public key is unreadable: {primary_error}"
+            raise SignatureInvalidError(msg) from primary_error
 
         raise SignatureInvalidError(
             f"No key with fingerprint {fingerprint} found in key store or keyring"

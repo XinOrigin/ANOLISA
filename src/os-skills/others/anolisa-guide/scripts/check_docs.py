@@ -29,6 +29,7 @@ from pathlib import Path
 MAX_DAYS = 7  # 最大允许天数
 TIMEOUT = 420  # 爬取超时时间（秒）；必须大于 crawl_docs 自身最坏耗时
 # （13 页 × (30 秒请求超时 + 0.5 秒间隔) ≈ 396 秒），否则慢网络下每轮都被杀掉
+VENV_TIMEOUT = 190  # 虚拟环境准备超时时间（秒）；大于 setup_env 自身超时上限
 
 # 目录常量
 USER_CACHE_DIR = Path.home() / ".cache" / "anolisa"
@@ -140,14 +141,15 @@ def ensure_venv() -> Path | None:
             cwd=SCRIPT_DIR,
             capture_output=True,
             text=True,
-            timeout=120
+            timeout=VENV_TIMEOUT,
         )
         
         if result.returncode == 0 and check_venv():
             print("[虚拟环境] 创建成功，后续可直接复用")
             return get_venv_python()
         else:
-            print(f"[失败] {result.stderr}")
+            detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+            print(f"[失败] {detail or '虚拟环境不可用'}")
             return None
             
     except Exception as e:
@@ -181,7 +183,8 @@ def run_crawl(output_dir: Path) -> bool:
         )
         
         if result.returncode != 0:
-            print(f"[失败] {result.stderr}")
+            detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+            print(f"[失败] {detail or f'crawl_docs.py 退出码 {result.returncode}'}")
             return False
 
         # crawl_docs.py 抓取全部失败也返回 0，缓存里可能零页或仍是爬取前的旧页。
@@ -204,50 +207,57 @@ def run_crawl(output_dir: Path) -> bool:
 
 def main():
     """主函数：检查并选择文档目录（优先静态文档）"""
-    
+    try:
+        static_ready = STATIC_DIR.is_dir()
+    except OSError:
+        static_ready = False
+
     # 1. 优先检查静态文档
-    if STATIC_DIR.exists():
+    if static_ready:
         fresh, msg = check_freshness(STATIC_DIR)
-        
+
         if fresh:
             # 静态文档新鲜，直接使用
             print(f"[使用静态] {msg}")
             print(STATIC_DIR)
             return 0
-        
+
         # 静态文档过期，进入更新流程
         print(f"[静态过期] {msg}")
-    
-    # 2. 检查用户缓存目录
-    if CACHE_DIR.exists():
-        fresh, msg = check_freshness(CACHE_DIR)
-        
-        if fresh:
-            # 缓存文档新鲜，使用缓存
-            print(f"[使用缓存] {msg}")
-            print(CACHE_DIR)
-            return 0
-        
-        # 缓存过期，更新缓存
-        print(f"[缓存过期] {msg}")
-        if run_crawl(CACHE_DIR):
-            print(CACHE_DIR)
-            return 0
-    
-    # 3. 需要创建缓存并更新
-    print("[创建缓存] 正在准备文档...")
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    
-    if run_crawl(CACHE_DIR):
-        print(CACHE_DIR)
-        return 0
-    
-    # 4. 爬取失败，使用静态文档兜底
-    if STATIC_DIR.exists():
+
+    # 2. 检查或创建用户缓存目录（与过期更新互斥，避免失败后重复爬取）
+    try:
+        if CACHE_DIR.is_dir():
+            fresh, msg = check_freshness(CACHE_DIR)
+
+            if fresh:
+                # 缓存文档新鲜，使用缓存
+                print(f"[使用缓存] {msg}")
+                print(CACHE_DIR)
+                return 0
+
+            # 缓存过期，更新缓存一次；失败直接回退到静态文档
+            print(f"[缓存过期] {msg}")
+            if run_crawl(CACHE_DIR):
+                print(CACHE_DIR)
+                return 0
+        elif CACHE_DIR.exists() or CACHE_DIR.is_symlink():
+            print(f"[错误] 缓存路径不是有效目录: {CACHE_DIR}")
+        else:
+            print("[创建缓存] 正在准备文档...")
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            if run_crawl(CACHE_DIR):
+                print(CACHE_DIR)
+                return 0
+    except OSError as e:
+        print(f"[错误] 缓存目录不可用: {e}")
+
+    # 4. 爬取失败或缓存不可用，使用静态文档兜底
+    if static_ready:
         print("[兜底] 使用静态文档")
         print(STATIC_DIR)
         return 0
-    
+
     # 5. 完全失败
     print("[错误] 无法获取文档")
     return 1

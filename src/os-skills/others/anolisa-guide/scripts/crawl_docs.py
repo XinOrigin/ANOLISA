@@ -326,18 +326,23 @@ def post_process_markdown(content):
 def _write_text_atomic(output_path, content):
     """原子写入文本文件，避免中断时破坏已有缓存"""
     output_path = Path(output_path)
+    mode = 0o644
     try:
-        mode = stat.S_IMODE(output_path.stat().st_mode)
+        st = os.lstat(output_path)
+        if stat.S_ISREG(st.st_mode):
+            mode = stat.S_IMODE(st.st_mode)
     except OSError:
-        mode = 0o644
+        pass
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{output_path.name}.",
         suffix=".tmp",
         dir=output_path.parent,
     )
+    fd_closed = False
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            fd_closed = True
             f.write(content)
         try:
             os.chmod(tmp_name, mode)
@@ -345,6 +350,11 @@ def _write_text_atomic(output_path, content):
             pass
         os.replace(tmp_name, output_path)
     except BaseException:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -412,7 +422,17 @@ def crawl_all_docs(reference_dir):
         
         # 保存文件
         output_path = reference_dir / f"{filename}.md"
-        save_markdown_file(data, output_path)
+        try:
+            save_markdown_file(data, output_path)
+        except (OSError, ValueError) as exc:
+            print(f"  ❌ 保存失败 ({output_path}): {exc}", file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': f'保存文档失败: {exc}',
+            })
+            continue
         
         print(f"  ✓ 已保存: {output_path}")
         print(f"  ✓ 内容长度: {len(data['content'])} 字符")
@@ -509,13 +529,27 @@ def main(argv=None):
     else:
         reference_dir = _resolve_default_output_dir()
     
-    # 确保 reference 目录存在
-    reference_dir.mkdir(parents=True, exist_ok=True)
-    
+    # 确保 reference 目录存在且可写（避免先发起网络请求再写盘失败）
+    try:
+        reference_dir.mkdir(parents=True, exist_ok=True)
+        if not reference_dir.is_dir():
+            print(f"错误: 输出路径不是有效目录: {reference_dir}", file=sys.stderr)
+            return 1
+        if not os.access(reference_dir, os.W_OK | os.X_OK):
+            print(f"错误: 输出目录不可写: {reference_dir}", file=sys.stderr)
+            return 1
+    except OSError as exc:
+        print(f"错误: 无法准备输出目录 {reference_dir}: {exc}", file=sys.stderr)
+        return 1
+
     print(f"输出目录: {reference_dir}")
-    
+
     # 爬取文档
-    summary = crawl_all_docs(reference_dir)
+    try:
+        summary = crawl_all_docs(reference_dir)
+    except OSError as exc:
+        print(f"错误: 写入文档目录 {reference_dir} 失败: {exc}", file=sys.stderr)
+        return 1
     if summary['failed_count'] > 0:
         print(
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",

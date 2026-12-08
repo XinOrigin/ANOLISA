@@ -182,9 +182,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         run_id = f"{task_id}-{int(time.time())}-{os.getpid()}"
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
-        sandbox_url = handle.sandbox_url
+        primary_interrupt = False
 
         try:
+            sandbox_url = handle.sandbox_url
             # --- Inject task files ---
             n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
             expected = len(task_def.sandbox_files) if task_def.sandbox_files else 0
@@ -251,9 +252,25 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             except Exception as audit_exc:
                 log(f"  [audit] WARN: failed to pre-fetch audit data: {audit_exc}")
 
+        except BaseException as exc:
+            primary_interrupt = not isinstance(exc, Exception)
+            raise
         finally:
-            cleanup_mock_services()
-            runner.stop_container(handle)
+            teardown_interrupt: BaseException | None = None
+            for label, action in (
+                ("cleanup_mock_services", cleanup_mock_services),
+                (f"stop_container({run_id})", lambda: runner.stop_container(handle)),
+            ):
+                try:
+                    action()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"  [WARNING] {label} failed: {exc}")
+                except BaseException as exc:  # noqa: BLE001
+                    log(f"  [WARNING] {label} failed: {exc}")
+                    if teardown_interrupt is None:
+                        teardown_interrupt = exc
+            if teardown_interrupt is not None and not primary_interrupt:
+                raise teardown_interrupt
 
         return {
             "task_id": task_id,

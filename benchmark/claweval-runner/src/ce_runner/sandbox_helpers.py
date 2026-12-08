@@ -54,17 +54,21 @@ def start_sandbox_container(
     import docker
 
     client = docker.from_env()
-    container = client.containers.run(
-        image=image,
-        detach=True,
-        name=f"claw-agent-{run_id}",
-        mem_limit=mem_limit,
-        nano_cpus=int(cpu_limit * 1e9),
-        ports={f"{sandbox_port}/tcp": host_port},  # FIXED port
-        labels={"app": "claw-eval", "role": "agent", "run_id": run_id},
-    )
-    sandbox_url = f"http://localhost:{host_port}"
     try:
+        container = client.containers.run(
+            image=image,
+            detach=True,
+            name=f"claw-agent-{run_id}",
+            mem_limit=mem_limit,
+            nano_cpus=int(cpu_limit * 1e9),
+            ports={f"{sandbox_port}/tcp": host_port},  # FIXED port
+            labels={"app": "claw-eval", "role": "agent", "run_id": run_id},
+        )
+    except BaseException:
+        _close_docker_client(client, run_id)
+        raise
+    try:
+        sandbox_url = f"http://localhost:{host_port}"
         _wait_healthy(f"{sandbox_url}/health")
         _probe_exec(sandbox_url)
         log(f"  [sandbox] container {run_id} ready on :{host_port}")
@@ -77,14 +81,27 @@ def start_sandbox_container(
     except BaseException:
         # The caller cannot release a container until its handle is returned.
         try:
-            _release_container(container, run_id)
+            _release_container(container, run_id, client=client)
         except BaseException as error:
             log(f"  [WARNING] startup cleanup({run_id}): {error}")
         raise
 
 
-def _release_container(container: Any, run_id: str) -> None:
-    errors = []
+def _close_docker_client(client: Any, run_id: str) -> BaseException | None:
+    close = getattr(client, "close", None)
+    if not callable(close):
+        return None
+    try:
+        close()
+    except BaseException as error:  # noqa: BLE001
+        log(f"  [WARNING] close_sandbox_client({run_id}): {error}")
+        if not isinstance(error, Exception):
+            return error
+    return None
+
+
+def _release_container(container: Any, run_id: str, client: Any = None) -> None:
+    errors: list[tuple[str, BaseException]] = []
     removed = False
     for name, action in (
         ("stop", lambda: container.stop(timeout=10)),
@@ -98,6 +115,10 @@ def _release_container(container: Any, run_id: str) -> None:
             errors.append((name, error))
     for name, error in errors:
         log(f"  [WARNING] {name}_sandbox_container({run_id}): {error}")
+    docker_client = client if client is not None else getattr(container, "client", None)
+    close_error = _close_docker_client(docker_client, run_id)
+    if close_error is not None:
+        errors.append(("close", close_error))
     if removed:
         log(f"  [sandbox] container {run_id} removed")
         # Let the fixed host port be released before another trial binds it.
@@ -108,7 +129,7 @@ def _release_container(container: Any, run_id: str) -> None:
 
 
 def stop_sandbox_container(handle) -> None:
-    """Stop and remove container, then wait for port release."""
+    """Stop and remove container, close handle.container.client, then wait for port release."""
     _release_container(handle.container, handle.run_id)
 
 

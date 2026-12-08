@@ -49,7 +49,13 @@ from pathlib import Path
 
 try:
     import yaml
-    from report_evidence import index_report_tasks, load_grading_result, load_task_info
+    from report_evidence import (
+        as_text,
+        extract_prompt_text,
+        index_report_tasks,
+        load_grading_result,
+        load_task_info,
+    )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -76,6 +82,10 @@ FAILURE_CATEGORIES = [
 ]
 
 
+def _as_str_list(value: object) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 def load_config(config_path: str | None, args) -> dict:
     """Load settings from config YAML, with CLI overrides.
 
@@ -92,22 +102,27 @@ def load_config(config_path: str | None, args) -> dict:
 
     if config_path:
         cfg_file = Path(config_path)
-        with open(cfg_file) as f:
+        with open(cfg_file, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
 
-        judge = cfg.get("judge", {})
-        model = cfg.get("model", {})
-        dflts = cfg.get("defaults", {})
+        judge = cfg.get("judge")
+        if not isinstance(judge, dict):
+            judge = {}
+        dflts = cfg.get("defaults")
+        if not isinstance(dflts, dict):
+            dflts = {}
 
         # Config dir is under claw-eval/, so paths are relative to its parent
         claw_eval_dir = cfg_file.parent
 
-        defaults["judge_api_key"] = judge.get("api_key", "")
-        defaults["judge_base_url"] = judge.get("base_url", "")
-        defaults["judge_model_id"] = judge.get("model_id", "")
+        defaults["judge_api_key"] = as_text(judge.get("api_key"))
+        defaults["judge_base_url"] = as_text(judge.get("base_url"))
+        defaults["judge_model_id"] = as_text(judge.get("model_id"))
 
-        trace_dir_name = dflts.get("trace_dir", "traces")
-        tasks_dir_name = dflts.get("tasks_dir", "tasks")
+        trace_dir_name = as_text(dflts.get("trace_dir")) or "traces"
+        tasks_dir_name = as_text(dflts.get("tasks_dir")) or "tasks"
         defaults["trace_dir"] = str(claw_eval_dir / trace_dir_name)
         defaults["tasks_dir"] = str(claw_eval_dir / tasks_dir_name)
         # Default output: reports/ sibling to trace_dir
@@ -165,25 +180,33 @@ def infer_failure_reason(grading: dict, scores: dict, primary_dimensions: list |
                            only include failures related to these dimensions.
     """
     reasons = []
-    for jc in grading.get("judge_calls", []):
+    judge_calls = grading.get("judge_calls") if isinstance(grading, dict) else []
+    for jc in judge_calls if isinstance(judge_calls, list) else []:
+        if not isinstance(jc, dict):
+            continue
         score = jc.get("score", 1.0)
-        reasoning = jc.get("reasoning", "")
-        rubric = jc.get("rubric_preview", "")[:80]
-        if score < 0.5:
+        reasoning = as_text(jc.get("reasoning"))
+        rubric = as_text(jc.get("rubric_preview"))[:80]
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and score < 0.5:
             reasons.append({"judge_rubric": rubric, "score": score, "reasoning": reasoning})
 
     # Get all low dimensions
     all_low_dims = {}
-    for key, val in scores.items():
-        if isinstance(val, (int, float)) and val < 0.5 and key not in (
-            "efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s"
-        ):
-            all_low_dims[key] = val
-    
+    if isinstance(scores, dict):
+        for key, val in scores.items():
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and val < 0.5
+                and key not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")
+            ):
+                all_low_dims[key] = val
+
     # Filter to only primary dimensions if specified
-    if primary_dimensions:
-        low_dims = {k: v for k, v in all_low_dims.items() if k in primary_dimensions}
-        ignored_dims = {k: v for k, v in all_low_dims.items() if k not in primary_dimensions}
+    valid_primary = _as_str_list(primary_dimensions)
+    if valid_primary:
+        low_dims = {k: v for k, v in all_low_dims.items() if k in valid_primary}
+        ignored_dims = {k: v for k, v in all_low_dims.items() if k not in valid_primary}
         
         if low_dims:
             reasons.append({"low_dimension_scores": low_dims})
@@ -196,30 +219,42 @@ def infer_failure_reason(grading: dict, scores: dict, primary_dimensions: list |
         if all_low_dims:
             reasons.append({"low_dimension_scores": all_low_dims})
 
-    reasons.append({"task_score": grading.get("task_score", 0)})
+    reasons.append({"task_score": grading.get("task_score", 0) if isinstance(grading, dict) else 0})
     return reasons
 
 
 def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
                          api_key: str, base_url: str, model_id: str) -> dict:
     """Use LLM to classify failure category + one-sentence key reason."""
-    scores = grading.get("scores", {})
-    task_score = grading.get("task_score", 0)
-    primary_dimensions = task_info.get("primary_dimensions", [])
+    if not isinstance(task_info, dict):
+        task_info = {}
+    raw_scores = grading.get("scores") if isinstance(grading, dict) else {}
+    scores = raw_scores if isinstance(raw_scores, dict) else {}
+    task_score = grading.get("task_score", 0) if isinstance(grading, dict) else 0
+    primary_dimensions = _as_str_list(task_info.get("primary_dimensions"))
 
     judge_reasons = []
-    for jc in grading.get("judge_calls", []):
-        if jc.get("score", 1.0) < 0.5:
+    judge_calls = grading.get("judge_calls") if isinstance(grading, dict) else []
+    for jc in judge_calls if isinstance(judge_calls, list) else []:
+        if not isinstance(jc, dict):
+            continue
+        score = jc.get("score", 1.0)
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and score < 0.5:
             judge_reasons.append({
-                "rubric": jc.get("rubric_preview", "")[:100],
-                "score": jc.get("score"),
-                "reasoning": jc.get("reasoning", ""),
+                "rubric": as_text(jc.get("rubric_preview"))[:100],
+                "score": score,
+                "reasoning": as_text(jc.get("reasoning")),
             })
 
     # Only include low dimensions that are relevant to this task
-    all_low_dims = {k: v for k, v in scores.items()
-                    if isinstance(v, (int, float)) and v < 0.5
-                    and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")}
+    all_low_dims = {
+        k: v
+        for k, v in scores.items()
+        if isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and v < 0.5
+        and k not in ("efficiency_turns", "efficiency_tokens", "efficiency_wall_time_s")
+    }
     
     # Filter to only include dimensions that are primary for this task
     # If task has no primary_dimensions defined, include all low dimensions
@@ -230,8 +265,14 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
         low_dims = all_low_dims
         ignored_dims = {}
 
-    wall_time = trace_end.get("wall_time_s", 0) if trace_end else 0
-    total_turns = trace_end.get("total_turns", 0) if trace_end else 0
+    raw_wall_time = trace_end.get("wall_time_s") if isinstance(trace_end, dict) else None
+    wall_time = (
+        raw_wall_time
+        if isinstance(raw_wall_time, (int, float)) and not isinstance(raw_wall_time, bool)
+        else 0
+    )
+    raw_turns = trace_end.get("total_turns") if isinstance(trace_end, dict) else None
+    total_turns = raw_turns if raw_turns is not None else 0
 
     # Build dimension relevance note
     dimension_note = ""
@@ -244,13 +285,15 @@ def llm_classify_failure(task_info: dict, grading: dict, trace_end: dict,
             for k, v in ignored_dims.items():
                 dimension_note += f"  - {k}: {v}\n"
 
+    prompt_preview = extract_prompt_text(task_info.get("prompt"))[:200]
+    rubric_preview = as_text(task_info.get("judge_rubric"))[:200]
     prompt = f"""You are analyzing why an AI agent trial failed. Provide a failure classification and a one-sentence key reason.
 
 ## Task Context
-- Task: {task_info.get('task_id', '')} ({task_info.get('task_name', '')})
-- Category: {task_info.get('category', '')}
-- Prompt: {task_info.get('prompt', '')[:200]}
-- Scoring rubric: {task_info.get('judge_rubric', '')[:200]}
+- Task: {as_text(task_info.get('task_id'))} ({as_text(task_info.get('task_name'))})
+- Category: {as_text(task_info.get('category'))}
+- Prompt: {prompt_preview}
+- Scoring rubric: {rubric_preview}
 {dimension_note}
 ## Trial Results
 - Task score: {task_score}
@@ -289,7 +332,10 @@ Do NOT include any other text or explanation. Only output the JSON."""
         text = resp.choices[0].message.content.strip()
         if text.startswith("```"):
             text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return json.loads(text)
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise TypeError("LLM response is not a JSON object")
+        return parsed
     except Exception as e:
         return {"category": "other", "key_reason_zh": f"LLM error: {str(e)[:100]}"}
 
@@ -303,15 +349,16 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     grading, trace_end = load_grading_result(trace_path)
 
-    scores = grading.get("scores", {}) if grading else {}
-    passed = grading.get("passed", False) if grading else False
-    task_score = grading.get("task_score", 0) if grading else 0
+    raw_scores = grading.get("scores") if isinstance(grading, dict) else {}
+    scores = raw_scores if isinstance(raw_scores, dict) else {}
+    passed = grading.get("passed", False) if isinstance(grading, dict) else False
+    task_score = grading.get("task_score", 0) if isinstance(grading, dict) else 0
     trial_id = trace_filename.replace(".jsonl", "").rsplit("_", 1)[-1]
 
     report = {
         "trace_file": trace_filename,
         "task_id": task_id,
-        "task_name": task_info.get("task_name", ""),
+        "task_name": as_text(task_info.get("task_name")),
         "trial_id": trial_id,
         "status": "succ" if passed else "fail",
         "task_score": task_score,
@@ -324,10 +371,15 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         return trace_filename, report
 
     if not passed:
-        primary_dims = task_info.get("primary_dimensions", [])
+        primary_dims = task_info.get("primary_dimensions")
+        if not isinstance(primary_dims, list):
+            primary_dims = []
+        scoring_components = task_info.get("scoring_components")
+        if not isinstance(scoring_components, list):
+            scoring_components = []
         report["failure_reason"] = infer_failure_reason(grading, scores, primary_dims)
-        report["task_scoring_components"] = task_info.get("scoring_components", [])
-        report["task_judge_rubric"] = task_info.get("judge_rubric", "")[:500]
+        report["task_scoring_components"] = scoring_components
+        report["task_judge_rubric"] = as_text(task_info.get("judge_rubric"))[:500]
         report["task_primary_dimensions"] = primary_dims
         if trace_end:
             report["total_turns"] = trace_end.get("total_turns")
@@ -396,7 +448,9 @@ def main():
             succ_count += 1
         elif report["status"] == "fail":
             fail_count += 1
-            fc = report.get("failure_classification", {})
+            fc = report.get("failure_classification")
+            if not isinstance(fc, dict):
+                fc = {}
             # The exception path also carries key_reason_zh, so a failure sentinel
             # must not be counted as a valid classification.
             if str(fc.get("key_reason_zh", "")).startswith("LLM error:"):
@@ -410,7 +464,7 @@ def main():
 
         out_name = trace_filename.replace(".jsonl", ".json")
         out_path = os.path.join(output_dir, out_name)
-        with open(out_path, "w") as f:
+        with open(out_path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
 
         if i % 20 == 0:

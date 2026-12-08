@@ -28,7 +28,7 @@ def load_task_info(task_id: str, tasks_dir: str, *, selected: dict | None = None
     yaml_path = Path(tasks_dir) / task_id / "task.yaml"
     if not yaml_path.is_file():
         return {"task_id": task_id, "error": "task.yaml not found"}
-    with yaml_path.open() as file:
+    with yaml_path.open(encoding="utf-8") as file:
         data = yaml.safe_load(file)
     return project_task(task_id, data)
 
@@ -46,7 +46,8 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
             continue
         if not isinstance(data, dict):
             continue
-        task_id = data.get("task_id", path.parent.name)
+        raw_task_id = data.get("task_id")
+        task_id = path.parent.name if raw_task_id in (None, "") else raw_task_id
         if isinstance(task_id, str) and task_id in task_ids:
             if task_id in selected:
                 raise ValueError(f"Multiple task definitions declare {task_id!r}")
@@ -54,17 +55,34 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
     return selected
 
 
-def project_task(task_id: str, data: dict) -> dict[str, Any]:
+def as_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def extract_prompt_text(prompt: Any) -> str:
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, dict):
+        return as_text(prompt.get("text"))
+    return ""
+
+
+def project_task(task_id: str, data: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        data = {}
+    declared_id = data.get("task_id")
+    scoring_components = data.get("scoring_components")
+    primary_dimensions = data.get("primary_dimensions")
     return {
-        "task_id": data.get("task_id", task_id),
-        "task_name": data.get("task_name", ""),
-        "category": data.get("category", ""),
-        "difficulty": data.get("difficulty", ""),
-        "prompt": data.get("prompt", {}).get("text", "")[:300],
-        "scoring_components": data.get("scoring_components", []),
-        "judge_rubric": data.get("judge_rubric", ""),
-        "reference_solution": data.get("reference_solution", "")[:300],
-        "primary_dimensions": data.get("primary_dimensions", []),
+        "task_id": declared_id if isinstance(declared_id, str) and declared_id else task_id,
+        "task_name": as_text(data.get("task_name")),
+        "category": as_text(data.get("category")),
+        "difficulty": as_text(data.get("difficulty")),
+        "prompt": extract_prompt_text(data.get("prompt"))[:300],
+        "scoring_components": scoring_components if isinstance(scoring_components, list) else [],
+        "judge_rubric": as_text(data.get("judge_rubric")),
+        "reference_solution": as_text(data.get("reference_solution"))[:300],
+        "primary_dimensions": primary_dimensions if isinstance(primary_dimensions, list) else [],
     }
 
 
@@ -74,9 +92,11 @@ def load_grading_result(
     """Read the last grading and trace-end events independently from JSONL."""
     grading = None
     trace_end = None
-    with open(trace_path) as file:
+    with open(trace_path, encoding="utf-8") as file:
         for line in file:
             event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
             if event.get("type") == "grading_result":
                 grading = event
             if event.get("type") == "trace_end":

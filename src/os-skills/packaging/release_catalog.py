@@ -11,17 +11,19 @@ from typing import List
 CATALOG = Path("packaging/released-skills.txt")
 SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 TABLE = re.compile(r"(?m)^[ \t]*\[")
-ADAPTER_SKILL = re.compile(r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#.*)?")
+ADAPTER_SKILL = re.compile(
+    r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#[^\r\n]*)?"
+)
 NAME = re.compile(
-    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#[^\r\n]*)?\r?$"""
 )
 SOURCE = re.compile(
-    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#[^\r\n]*)?\r?$"""
 )
 SKILLS_KEY = re.compile(
-    r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
+    r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\r\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
 )
-ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
+ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#[^\r\n]*)?")
 ADAPTER_VALUE = re.compile(
     r'(?P<key>framework|name|display_name|adapter_type|trust|dest)[ \t]*=[ \t]*"(?P<value>[^"\\\r\n]+)"'
     r"[ \t]*(?:#.*)?"
@@ -68,10 +70,13 @@ def release_manifest(text: str, released: List[Path]) -> str:
     if SKILLS_KEY.search(output[0]):
         raise ValueError("unsupported top-level OS Skills adapter declaration")
     seen = set()
+    seen_frameworks = set()
     framework = None
     for start, end in zip(starts, starts[1:] + [len(text)]):
         section = text[start:end]
         header, _, contents = section.lstrip().partition("\n")
+        if header.endswith("\r"):
+            header = header[:-1]
         lines = [
             line.strip()
             for line in contents.splitlines()
@@ -95,6 +100,11 @@ def release_manifest(text: str, released: List[Path]) -> str:
                 raise ValueError(
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
+            if framework in seen_frameworks:
+                raise ValueError(
+                    f"duplicate OS Skills adapter framework: {framework}"
+                )
+            seen_frameworks.add(framework)
         elif skill_table:
             entry_names = NAME.findall(contents)
             sources = SOURCE.findall(contents)
@@ -115,11 +125,20 @@ def release_manifest(text: str, released: List[Path]) -> str:
                 continue
         elif "adapters" in header or SKILLS_KEY.search(contents):
             raise ValueError(f"unsupported OS Skills adapter declaration in {header}")
+        else:
+            framework = None
         output.append(section)
     return "".join(output)
 
 
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    if layout not in ("source", "flat"):
+        raise ValueError(f"unsupported OS Skills staging layout: {layout}")
+    if destination.is_symlink():
+        raise ValueError(
+            f"OS Skills staging destination must not be a symlink: {destination}"
+        )
+    check_payload(source, released)
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
@@ -132,6 +151,11 @@ def check_payload(source: Path, released: List[Path]) -> None:
     """Do not let a released directory pull in unlisted Skill roots or links."""
     for path in released:
         folder = source / path
+        if (
+            (path.parent != Path(".") and (source / path.parent).is_symlink())
+            or folder.is_symlink()
+        ):
+            raise ValueError(f"released Skill payload contains a symlink: {path}")
         for child in folder.rglob("*"):
             if child.is_symlink():
                 raise ValueError(
@@ -170,7 +194,6 @@ def main() -> None:
             text = (args.source / "component.toml").read_text(encoding="utf-8")
             args.output.write_text(release_manifest(text, released), encoding="utf-8")
         else:
-            check_payload(args.source, released)
             stage(args.source, args.destination, released, args.layout)
     except (OSError, ValueError) as error:
         parser.exit(1, f"os-skills release catalog: {error}\n")

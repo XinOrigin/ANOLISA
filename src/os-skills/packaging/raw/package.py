@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,140 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_catalog import check_payload, read_catalog, release_manifest
+
+
+TABLE_START = re.compile(r"(?m)^[ \t]*\[")
+ADAPTER_TABLE_HEADER = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
+ADAPTER_FRAMEWORK = re.compile(
+    r'(?m)^[ \t]*framework[ \t]*=[ \t]*"(?P<framework>openclaw|hermes)"[ \t]*(?:#.*)?$'
+)
+OLD_ADAPTER = 'trust = "first-party"\ndest = "{datadir}/skills"'
+NEW_ADAPTER = (
+    'trust = "first-party"\nsource = ".anolisa"\n'
+    'dest = "{datadir}/adapters/os-skills/{framework}"'
+)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically using a temp file in the target directory."""
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            closed = True
+            handle.write(text)
+        os.chmod(temp_name, 0o644)
+        os.replace(temp_name, str(path))
+    except BaseException:
+        if not closed:
+            os.close(fd)
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_source_manifest(manifest: dict, version: str) -> None:
+    component = manifest.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("component.toml must define a [component] table")
+    name = component.get("name")
+    manifest_version = component.get("version")
+    if (
+        not isinstance(name, str)
+        or not isinstance(manifest_version, str)
+        or name != "os-skills"
+        or manifest_version != version
+    ):
+        raise ValueError("component.toml identity does not match the requested release")
+
+
+def _rewrite_raw_contract(source_contract: str, layout_text: str) -> str:
+    """Normalize line endings and rewrite source contract into the raw contract."""
+    normalized = source_contract.replace("\r\n", "\n")
+    normalized_layout = layout_text.replace("\r\n", "\n")
+    if (
+        normalized.count('anolisa_min_version = "0.1.15"') != 1
+        or normalized.count('modes = ["system"]') != 1
+        or normalized.count(OLD_ADAPTER) != 2
+    ):
+        raise ValueError("component.toml raw contract source has changed")
+    contract = normalized.replace(
+        'anolisa_min_version = "0.1.15"', 'anolisa_min_version = "0.1.16"'
+    )
+    contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
+    starts = [match.start() for match in TABLE_START.finditer(contract)]
+    prefix = contract[: starts[0]] if starts else contract
+    if OLD_ADAPTER in prefix:
+        raise ValueError("component.toml raw contract source has changed")
+    pieces = [prefix]
+    rewritten_frameworks = set()
+    for start, end in zip(starts, starts[1:] + [len(contract)]):
+        section = contract[start:end]
+        header, _, _ = section.lstrip().partition("\n")
+        if ADAPTER_TABLE_HEADER.fullmatch(header):
+            frameworks = ADAPTER_FRAMEWORK.findall(section)
+            if (
+                len(frameworks) != 1
+                or frameworks[0] in rewritten_frameworks
+                or section.count(OLD_ADAPTER) != 1
+            ):
+                raise ValueError("component.toml raw contract source has changed")
+            framework = frameworks[0]
+            section = section.replace(
+                OLD_ADAPTER, NEW_ADAPTER.replace("{framework}", framework), 1
+            )
+            rewritten_frameworks.add(framework)
+        elif OLD_ADAPTER in section:
+            raise ValueError("component.toml raw contract source has changed")
+        pieces.append(section)
+    if rewritten_frameworks != {"openclaw", "hermes"}:
+        raise ValueError("component.toml raw contract source has changed")
+    return "".join(pieces) + "\n" + normalized_layout
+
+
+def _validate_raw_manifest(raw_manifest: dict, arch: str) -> None:
+    component = raw_manifest.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("raw contract must define a [component] table")
+    platform = component.get("platform")
+    if not isinstance(platform, dict):
+        raise ValueError("raw contract must define a [component.platform] table")
+    platform_os = platform.get("os")
+    platform_arch = platform.get("arch")
+    if (
+        not isinstance(platform_os, list)
+        or not all(isinstance(item, str) for item in platform_os)
+        or not isinstance(platform_arch, list)
+        or not all(isinstance(item, str) for item in platform_arch)
+    ):
+        raise ValueError("raw contract platform.os and platform.arch must be string lists")
+    if "linux" not in platform_os or arch not in platform_arch:
+        raise ValueError(f"raw contract does not support linux/{arch}")
+    adapters = raw_manifest.get("adapters")
+    if (
+        not isinstance(adapters, list)
+        or not adapters
+        or not all(isinstance(item, dict) for item in adapters)
+    ):
+        raise ValueError("raw contract must define [[adapters]] tables")
+    frameworks = set()
+    for adapter in adapters:
+        framework = adapter.get("framework")
+        if (
+            not isinstance(framework, str)
+            or framework not in {"openclaw", "hermes"}
+            or framework in frameworks
+            or adapter.get("source") != ".anolisa"
+            or adapter.get("dest") != f"{{datadir}}/adapters/os-skills/{framework}"
+        ):
+            raise ValueError("raw adapter path does not match the package layout")
+        frameworks.add(framework)
+    if frameworks != {"openclaw", "hermes"}:
+        raise ValueError("raw contract must define openclaw and hermes adapters")
 
 
 def sha256(data: bytes) -> str:
@@ -42,39 +177,18 @@ def decode_git_path(raw: bytes) -> str:
 def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> Path:
     released = read_catalog(source)
     check_payload(source, released)
-    source_contract = release_manifest(
-        (source / "component.toml").read_text(encoding="utf-8"), released
-    )
+    with (source / "component.toml").open("r", encoding="utf-8", newline="") as handle:
+        raw_component_toml = handle.read()
+    source_contract = release_manifest(raw_component_toml, released)
     manifest = tomllib.loads(source_contract)
-    if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
-        raise ValueError("component.toml identity does not match the requested release")
-    old_adapter = 'trust = "first-party"\ndest = "{datadir}/skills"'
-    new_adapter = (
-        'trust = "first-party"\nsource = ".anolisa"\n'
-        'dest = "{datadir}/adapters/os-skills/{framework}"'
-    )
-    if (
-        source_contract.count('anolisa_min_version = "0.1.15"') != 1
-        or source_contract.count('modes = ["system"]') != 1
-        or source_contract.count(old_adapter) != 2
-    ):
-        raise ValueError("component.toml raw contract source has changed")
-    contract = source_contract.replace(
-        'anolisa_min_version = "0.1.15"', 'anolisa_min_version = "0.1.16"'
-    )
-    contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
-    for framework in ("openclaw", "hermes"):
-        contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
-    contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
+    _validate_source_manifest(manifest, version)
+    with Path(__file__).with_name("layout.toml").open(
+        "r", encoding="utf-8", newline=""
+    ) as handle:
+        layout_text = handle.read()
+    contract = _rewrite_raw_contract(source_contract, layout_text)
     raw_manifest = tomllib.loads(contract)
-    platform = raw_manifest["component"]["platform"]
-    if "linux" not in platform["os"] or arch not in platform["arch"]:
-        raise ValueError(f"raw contract does not support linux/{arch}")
-    for adapter in raw_manifest["adapters"]:
-        if adapter["source"] != ".anolisa" or adapter["dest"] != (
-            f"{{datadir}}/adapters/os-skills/{adapter['framework']}"
-        ):
-            raise ValueError("raw adapter path does not match the package layout")
+    _validate_raw_manifest(raw_manifest, arch)
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", "."], cwd=source, check=True, capture_output=True
     )
@@ -95,7 +209,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     if any((directory / "SKILL.md").as_posix() not in tracked for directory in released):
         raise ValueError("every released SKILL.md must be tracked")
     source_bytes = os.fsencode(source)
-    files = {".anolisa/component.toml": contract.encode()}
+    files = {".anolisa/component.toml": contract.encode("utf-8")}
     for directory in released:
         for raw_name in tracked_bytes:
             path = decode_git_path(raw_name)
@@ -144,7 +258,10 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
                         tar.addfile(entry, io.BytesIO(data))
         staged.replace(archive)
     archive_hash = sha256(archive.read_bytes())
-    (output / f"{archive_name}.sha256").write_text(f"{archive_hash}  {archive_name}\n")
+    _write_text_atomic(
+        output / f"{archive_name}.sha256",
+        f"{archive_hash}  {archive_name}\n",
+    )
     identity = f"os-skills-{version}-linux-{arch}-tar"
     components = [
         {
@@ -181,9 +298,11 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         + [{"ref": c["bom-ref"], "dependsOn": []} for c in components],
     }
     sbom_path = output / f"{archive_name}.cdx.json"
-    sbom_path.write_text(json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n")
-    (output / f"{sbom_path.name}.sha256").write_text(
-        f"{sha256(sbom_path.read_bytes())}  {sbom_path.name}\n"
+    sbom_text = json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n"
+    _write_text_atomic(sbom_path, sbom_text)
+    _write_text_atomic(
+        output / f"{sbom_path.name}.sha256",
+        f"{sha256(sbom_text.encode('utf-8'))}  {sbom_path.name}\n",
     )
     return archive
 

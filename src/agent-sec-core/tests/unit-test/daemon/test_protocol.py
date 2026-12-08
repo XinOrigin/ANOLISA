@@ -5,12 +5,17 @@ import uuid
 from pathlib import Path
 
 import pytest
-from agent_sec_cli.daemon.errors import BadRequestError, PayloadTooLargeError
+from agent_sec_cli.daemon.errors import (
+    BadRequestError,
+    PayloadTooLargeError,
+    ResponseTooLargeError,
+)
 from agent_sec_cli.daemon.protocol import (
     MAX_TIMEOUT_MS,
     DaemonRequest,
     NDJSONFrameParser,
     parse_request_line,
+    parse_response_line,
     request_to_payload,
 )
 from agent_sec_cli.daemon.registry import (
@@ -184,3 +189,35 @@ def test_dispatch_applies_request_timeout(tmp_path: Path):
         "code": "timeout",
         "message": "daemon request timed out after 1 ms",
     }
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, "16", 1.5])
+def test_frame_parser_rejects_invalid_max_frame_bytes(value):
+    with pytest.raises(ValueError, match="max_frame_bytes"):
+        NDJSONFrameParser(max_frame_bytes=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, "16", 1.5])
+def test_parse_request_line_rejects_invalid_max_request_bytes(value):
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        parse_request_line(
+            b'{"method":"daemon.health"}\n',
+            max_request_bytes=value,
+        )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, "16", 1.5])
+def test_parse_response_line_rejects_invalid_max_response_bytes(value):
+    with pytest.raises(ValueError, match="max_response_bytes"):
+        parse_response_line(
+            b'{"request_id":"req-1","ok":true}\n',
+            max_response_bytes=value,
+        )
+
+
+def test_parse_response_line_rejects_oversized_response():
+    with pytest.raises(ResponseTooLargeError):
+        parse_response_line(
+            b'{"request_id":"req-1","ok":true}\n',
+            max_response_bytes=16,
+        )

@@ -8,6 +8,7 @@ import os
 import socket
 import stat
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +25,8 @@ from agent_sec_cli.correlation_context import (
 from agent_sec_cli.daemon import server as daemon_server_module
 from agent_sec_cli.daemon.client import DaemonClient, daemon_health_reachable
 from agent_sec_cli.daemon.errors import (
+    BusyError,
+    DaemonClientTimeoutError,
     DaemonProtocolError,
     DaemonRuntimePathError,
 )
@@ -2018,6 +2021,447 @@ def test_invalid_notify_key_fails_before_bind_or_job_start(
     assert lock is None
     assert jobs_started is False
     assert socket_exists is False
+
+
+class _FakeTransport:
+    def __init__(self) -> None:
+        self.aborted = False
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+class _FakeWriter:
+    def __init__(
+        self,
+        *,
+        drain_delay: float = 0.0,
+        drain_exc: BaseException | None = None,
+        stall_drain: bool = False,
+        stall_close: bool = False,
+    ) -> None:
+        self.transport = _FakeTransport()
+        self.wrote = False
+        self.closed = False
+        self.wait_closed_called = False
+        self.wait_closed_started = asyncio.Event()
+        self._drain_delay = drain_delay
+        self._drain_exc = drain_exc
+        self._stall_drain = stall_drain
+        self._stall_close = stall_close
+
+    def write(self, _data: bytes) -> None:
+        self.wrote = True
+
+    async def drain(self) -> None:
+        if self._drain_exc is not None:
+            raise self._drain_exc
+        if self._drain_delay > 0:
+            await asyncio.sleep(self._drain_delay)
+        if self._stall_drain:
+            await asyncio.Event().wait()
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.wait_closed_started.set()
+        if self._stall_close:
+            await asyncio.Event().wait()
+        self.wait_closed_called = True
+
+
+def test_daemon_write_response_times_out_stalled_drain_and_aborts_writer(
+    tmp_path: Path,
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger="agent-sec-core.daemon")
+
+    async def scenario():
+        writer = _FakeWriter(stall_drain=True)
+        server = DaemonServer(
+            socket_path=tmp_path / "runtime" / "daemon.sock",
+            response_write_timeout_ms=25,
+        )
+        bytes_out, response = await asyncio.wait_for(
+            server._write_response(
+                writer,
+                success_response("req-stalled-write"),
+            ),
+            timeout=0.5,
+        )
+        return bytes_out, response, writer
+
+    bytes_out, response, writer = asyncio.run(scenario())
+
+    assert bytes_out == 0
+    assert response.request_id == "req-stalled-write"
+    assert writer.wrote is True
+    assert writer.closed is True
+    assert writer.transport.aborted is True
+    assert writer.wait_closed_called is True
+    events = [getattr(r, "diagnostic_event", None) for r in caplog.records]
+    assert "daemon_response_write_timeout" in events
+
+
+def test_daemon_write_response_aborts_on_broken_pipe_and_wait_closed_timeout(
+    tmp_path: Path,
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger="agent-sec-core.daemon")
+
+    async def scenario():
+        server = DaemonServer(
+            socket_path=tmp_path / "runtime" / "daemon.sock",
+            response_write_timeout_ms=25,
+        )
+        broken_writer = _FakeWriter(
+            drain_exc=BrokenPipeError("peer disconnected"),
+        )
+        broken_bytes, _ = await asyncio.wait_for(
+            server._write_response(
+                broken_writer,
+                success_response("req-broken"),
+            ),
+            timeout=0.5,
+        )
+        stalled_close_writer = _FakeWriter(stall_close=True)
+        stalled_bytes, _ = await asyncio.wait_for(
+            server._write_response(
+                stalled_close_writer,
+                success_response("req-stalled-close"),
+            ),
+            timeout=0.5,
+        )
+        return (
+            broken_bytes,
+            broken_writer,
+            stalled_bytes,
+            stalled_close_writer,
+        )
+
+    (
+        broken_bytes,
+        broken_writer,
+        stalled_bytes,
+        stalled_close_writer,
+    ) = asyncio.run(scenario())
+
+    assert broken_bytes == 0
+    assert broken_writer.closed is True
+    assert broken_writer.transport.aborted is True
+    assert broken_writer.wait_closed_called is True
+    assert stalled_bytes > 0
+    assert stalled_close_writer.closed is True
+    assert stalled_close_writer.transport.aborted is True
+    events = [getattr(r, "diagnostic_event", None) for r in caplog.records]
+    assert "daemon_response_write_timeout" in events
+
+
+def test_daemon_close_writer_aborts_transport_when_wait_closed_cancelled(
+    tmp_path: Path,
+):
+    async def scenario():
+        writer = _FakeWriter(stall_close=True)
+        server = DaemonServer(
+            socket_path=tmp_path / "runtime" / "daemon.sock",
+        )
+        write_task = asyncio.create_task(
+            server._write_response(
+                writer,
+                success_response("req-cancel-close"),
+            ),
+        )
+        await asyncio.wait_for(
+            writer.wait_closed_started.wait(),
+            timeout=0.5,
+        )
+        write_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(write_task, timeout=0.5)
+        return writer
+
+    writer = asyncio.run(scenario())
+
+    assert writer.closed is True
+    assert writer.transport.aborted is True
+
+
+def test_daemon_write_response_shares_deadline_between_drain_and_close(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger="agent-sec-core.daemon")
+    observed_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(awaitable, timeout):
+        observed_timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(
+        "agent_sec_cli.daemon.server.asyncio.wait_for",
+        spy_wait_for,
+    )
+
+    async def scenario():
+        server = DaemonServer(
+            socket_path=tmp_path / "runtime" / "daemon.sock",
+            response_write_timeout_ms=200,
+        )
+        shared_writer = _FakeWriter(drain_delay=0.05, stall_close=True)
+        await real_wait_for(
+            server._write_response(
+                shared_writer,
+                success_response("req-shared-deadline"),
+            ),
+            timeout=1.0,
+        )
+        expired_writer = _FakeWriter()
+        await real_wait_for(
+            server._close_writer(
+                expired_writer,
+                deadline=time.monotonic() - 0.1,
+                request_id="req-expired-deadline",
+            ),
+            timeout=0.5,
+        )
+        return shared_writer, expired_writer
+
+    shared_writer, expired_writer = asyncio.run(scenario())
+
+    assert shared_writer.closed is True
+    assert shared_writer.transport.aborted is True
+    assert len(observed_timeouts) == 3
+    assert observed_timeouts[0] == pytest.approx(0.2)
+    assert 0 < observed_timeouts[1] < 0.18
+    assert observed_timeouts[2] == pytest.approx(0.2)
+    assert expired_writer.closed is True
+    assert expired_writer.transport.aborted is True
+    assert expired_writer.wait_closed_called is True
+    timeout_event = "daemon_response_write_timeout"
+    request_ids = [
+        getattr(r, "diagnostic_request_id", None)
+        for r in caplog.records
+        if getattr(r, "diagnostic_event", None) == timeout_event
+    ]
+    assert "req-shared-deadline" in request_ids
+    assert "req-expired-deadline" in request_ids
+
+
+def test_daemon_immediate_error_and_handle_client_bound_stalled_writer(
+    tmp_path: Path,
+):
+    async def scenario():
+        server = DaemonServer(
+            socket_path=tmp_path / "runtime" / "daemon.sock",
+            max_connections=1,
+            response_write_timeout_ms=25,
+        )
+        busy_writer = _FakeWriter(stall_drain=True)
+        await asyncio.wait_for(
+            server._write_immediate_error(busy_writer, BusyError()),
+            timeout=0.5,
+        )
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"method":"daemon.health"}\n')
+        reader.feed_eof()
+        client_writer = _FakeWriter(stall_drain=True)
+        await asyncio.wait_for(
+            server._handle_client(reader, client_writer),
+            timeout=0.5,
+        )
+        return (
+            busy_writer,
+            client_writer,
+            server._active_connections,
+            len(server._client_tasks),
+        )
+
+    busy_writer, client_writer, active, tasks = asyncio.run(scenario())
+
+    assert busy_writer.wrote is True
+    assert busy_writer.closed is True
+    assert busy_writer.transport.aborted is True
+    assert busy_writer.wait_closed_called is True
+    assert client_writer.wrote is True
+    assert client_writer.closed is True
+    assert client_writer.transport.aborted is True
+    assert client_writer.wait_closed_called is True
+    assert active == 0
+    assert tasks == 0
+
+
+def test_daemon_client_enforces_monotonic_deadline_against_slow_drip_peer(
+    tmp_path: Path,
+):
+    socket_path = tmp_path / "slow-drip.sock"
+    ready = threading.Event()
+    stop = threading.Event()
+    payload = (
+        b'{"request_id":"req-slow","ok":true,'
+        b'"data":{"pad":"0123456789abcdef0123"}}\n'
+    )
+
+    def serve_slow_drip() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(socket_path))
+            srv.listen(1)
+            srv.settimeout(1.0)
+            ready.set()
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    conn.recv(4096)
+                for byte in payload:
+                    if stop.is_set():
+                        break
+                    try:
+                        conn.sendall(bytes([byte]))
+                    except OSError:
+                        break
+                    if stop.wait(0.02):
+                        break
+
+    thread = threading.Thread(target=serve_slow_drip, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=1.0)
+
+    client = DaemonClient(socket_path=socket_path, timeout_ms=80)
+    started = time.monotonic()
+    try:
+        with pytest.raises(DaemonClientTimeoutError, match="timed out"):
+            client.call("daemon.health", trace_context={})
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+    assert elapsed < 0.6
+
+
+def test_daemon_client_raises_timeout_when_deadline_already_elapsed(
+    monkeypatch,
+    tmp_path: Path,
+):
+    server_socket, client_socket = socket.socketpair()
+    ticks = iter([10.0, 10.5])
+    monkeypatch.setattr(
+        "agent_sec_cli.daemon.client.time.monotonic",
+        lambda: next(ticks, 10.5),
+    )
+    try:
+        client = DaemonClient(socket_path=tmp_path / "unused.sock")
+        server_socket.sendall(b"{")
+        with pytest.raises(DaemonClientTimeoutError, match="timed out"):
+            client._read_response_line(client_socket, deadline=10.1)
+    finally:
+        server_socket.close()
+        client_socket.close()
+
+
+def test_daemon_client_rejects_eof_truncated_response_without_newline(
+    tmp_path: Path,
+):
+    server_socket, client_socket = socket.socketpair()
+    try:
+        client = DaemonClient(socket_path=tmp_path / "unused.sock")
+        server_socket.sendall(b'{"request_id":"req-1"')
+        server_socket.shutdown(socket.SHUT_WR)
+        with pytest.raises(DaemonProtocolError, match="incomplete response"):
+            client._read_response_line(client_socket)
+    finally:
+        server_socket.close()
+        client_socket.close()
+
+    socket_path = tmp_path / "eof-no-newline.sock"
+    ready = threading.Event()
+    valid_json_no_newline = (
+        b'{"request_id":"req-1","ok":true,"data":{},'
+        b'"stdout":"","stderr":"","exit_code":0}'
+    )
+
+    def serve_without_newline() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(socket_path))
+            srv.listen(1)
+            srv.settimeout(1.0)
+            ready.set()
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    conn.recv(4096)
+                    conn.sendall(valid_json_no_newline)
+
+    thread = threading.Thread(target=serve_without_newline, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=1.0)
+
+    client = DaemonClient(socket_path=socket_path, timeout_ms=500)
+    try:
+        with pytest.raises(DaemonProtocolError, match="incomplete response"):
+            client.call("daemon.health", trace_context={})
+    finally:
+        thread.join(timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_request_bytes",
+        "max_response_bytes",
+        "request_read_timeout_ms",
+        "response_write_timeout_ms",
+    ],
+)
+@pytest.mark.parametrize("value", [0, -1, True, False, "10", 1.5])
+def test_daemon_server_rejects_invalid_positive_bounds(
+    tmp_path: Path,
+    field: str,
+    value,
+):
+    with pytest.raises(ValueError, match=field):
+        DaemonServer(
+            socket_path=tmp_path / "daemon.sock",
+            **{field: value},
+        )
+
+
+def test_daemon_server_validates_max_connections(tmp_path: Path):
+    zero_server = DaemonServer(
+        socket_path=tmp_path / "daemon.sock",
+        max_connections=0,
+    )
+    assert zero_server.max_connections == 0
+
+    for invalid in (-1, True, False, "1", 1.5):
+        with pytest.raises(ValueError, match="max_connections"):
+            DaemonServer(
+                socket_path=tmp_path / "daemon.sock",
+                max_connections=invalid,
+            )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, "16", 1.5])
+def test_daemon_client_rejects_invalid_max_response_bytes(
+    tmp_path: Path,
+    value,
+):
+    with pytest.raises(ValueError, match="max_response_bytes"):
+        DaemonClient(
+            socket_path=tmp_path / "unused.sock",
+            max_response_bytes=value,
+        )
 
 
 async def _send_daemon_request(

@@ -9,6 +9,7 @@ from agent_sec_cli.daemon.errors import (
     BadRequestError,
     DaemonError,
     PayloadTooLargeError,
+    ResponseTooLargeError,
 )
 
 DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -20,6 +21,13 @@ MAX_TIMEOUT_MS = 5 * 60 * 1000
 def generate_request_id() -> str:
     """Create a daemon-owned request id for one request."""
     return str(uuid.uuid4())
+
+
+def validate_positive_int(name: str, value: int) -> int:
+    """Validate that *value* is a positive non-bool integer."""
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -51,7 +59,10 @@ class NDJSONFrameParser:
     """Incrementally extracts newline-delimited JSON frames from byte chunks."""
 
     def __init__(self, max_frame_bytes: int) -> None:
-        self._max_frame_bytes = max_frame_bytes
+        self._max_frame_bytes = validate_positive_int(
+            "max_frame_bytes",
+            max_frame_bytes,
+        )
         self._buffer = bytearray()
 
     def feed(self, chunk: bytes) -> list[bytes]:
@@ -130,6 +141,7 @@ def parse_request_line(
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
 ) -> DaemonRequest:
     """Parse and validate one NDJSON request frame."""
+    validate_positive_int("max_request_bytes", max_request_bytes)
     if len(line) > max_request_bytes:
         raise PayloadTooLargeError(max_request_bytes)
 
@@ -222,8 +234,14 @@ def serialize_response(response: DaemonResponse) -> bytes:
     return _json_line(response_to_payload(response))
 
 
-def parse_response_line(line: bytes) -> DaemonResponse:
+def parse_response_line(
+    line: bytes,
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+) -> DaemonResponse:
     """Parse and validate one daemon response frame."""
+    validate_positive_int("max_response_bytes", max_response_bytes)
+    if len(line) > max_response_bytes:
+        raise ResponseTooLargeError(max_response_bytes)
     payload = _decode_json_object(line)
 
     request_id = payload.get("request_id")

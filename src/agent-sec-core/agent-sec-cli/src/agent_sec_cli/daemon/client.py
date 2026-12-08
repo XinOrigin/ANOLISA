@@ -1,6 +1,7 @@
 """Stdlib Unix socket client for the agent-sec daemon."""
 
 import socket
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from agent_sec_cli.daemon.protocol import (
     DaemonResponse,
     parse_response_line,
     serialize_request,
+    validate_positive_int,
 )
 from agent_sec_cli.daemon.runtime import resolve_socket_path
 
@@ -36,7 +38,10 @@ class DaemonClient:
     ) -> None:
         self.socket_path = resolve_socket_path(socket_path)
         self.timeout_ms = _validate_client_timeout_ms(timeout_ms)
-        self.max_response_bytes = max_response_bytes
+        self.max_response_bytes = validate_positive_int(
+            "max_response_bytes",
+            max_response_bytes,
+        )
 
     def call(
         self,
@@ -66,29 +71,50 @@ class DaemonClient:
         )
         return self._send_request(request, effective_timeout_ms)
 
-    def _send_request(self, request: DaemonRequest, timeout_ms: int) -> DaemonResponse:
-        timeout_seconds = timeout_ms / 1000
+    def _send_request(
+        self,
+        request: DaemonRequest,
+        timeout_ms: int,
+    ) -> DaemonResponse:
+        deadline = time.monotonic() + (timeout_ms / 1000)
+        payload = serialize_request(request)
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client_socket:
-                client_socket.settimeout(timeout_seconds)
+            with socket.socket(
+                socket.AF_UNIX,
+                socket.SOCK_STREAM,
+            ) as client_socket:
+                client_socket.settimeout(_remaining_timeout(deadline))
                 client_socket.connect(str(self.socket_path))
-                client_socket.sendall(serialize_request(request))
-                response_line = self._read_response_line(client_socket)
+                client_socket.settimeout(_remaining_timeout(deadline))
+                client_socket.sendall(payload)
+                response_line = self._read_response_line(
+                    client_socket,
+                    deadline=deadline,
+                )
         except socket.timeout as exc:
             raise DaemonClientTimeoutError("daemon request timed out") from exc
         except OSError as exc:
             raise DaemonTransportError(f"daemon is unavailable: {exc}") from exc
 
         try:
-            return parse_response_line(response_line)
+            return parse_response_line(
+                response_line,
+                max_response_bytes=self.max_response_bytes,
+            )
         except Exception as exc:
             raise DaemonProtocolError("daemon returned an invalid response") from exc
 
-    def _read_response_line(self, client_socket: socket.socket) -> bytes:
+    def _read_response_line(
+        self,
+        client_socket: socket.socket,
+        deadline: float | None = None,
+    ) -> bytes:
         chunks: list[bytes] = []
         total_bytes = 0
 
         while True:
+            if deadline is not None:
+                client_socket.settimeout(_remaining_timeout(deadline))
             chunk = client_socket.recv(4096)
             if not chunk:
                 break
@@ -104,17 +130,21 @@ class DaemonClient:
             raise DaemonTransportError("daemon returned an empty response")
 
         raw_response = b"".join(chunks)
-        response_line, _separator, _remaining = raw_response.partition(b"\n")
+        response_line, separator, _remaining = raw_response.partition(b"\n")
+        if not separator:
+            raise DaemonProtocolError("daemon returned an incomplete response")
         return response_line
 
 
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DaemonClientTimeoutError("daemon request timed out")
+    return remaining
+
+
 def _validate_client_timeout_ms(timeout_ms: int) -> int:
-    if (
-        not isinstance(timeout_ms, int)
-        or isinstance(timeout_ms, bool)
-        or timeout_ms <= 0
-    ):
-        raise ValueError("timeout_ms must be a positive integer")
+    validate_positive_int("timeout_ms", timeout_ms)
     if timeout_ms > MAX_TIMEOUT_MS:
         raise ValueError(f"timeout_ms must not exceed {MAX_TIMEOUT_MS}")
     return timeout_ms

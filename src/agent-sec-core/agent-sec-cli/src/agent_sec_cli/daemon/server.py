@@ -48,6 +48,7 @@ from agent_sec_cli.daemon.protocol import (
     generate_request_id,
     parse_request_line,
     serialize_response,
+    validate_positive_int,
 )
 from agent_sec_cli.daemon.registry import MethodRegistry
 from agent_sec_cli.daemon.runtime import (
@@ -75,6 +76,7 @@ LOGGER = logging.getLogger("agent-sec-core.daemon")
 DEFAULT_MAX_CONNECTIONS = 64
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 2.0
 DEFAULT_REQUEST_READ_TIMEOUT_MS = 5000
+DEFAULT_RESPONSE_WRITE_TIMEOUT_MS = 5000
 SocketIdentity = tuple[int, int]
 _AUTH_WIRE_FRAME_LIMIT = AUTH_FRAME_LIMIT + 1
 
@@ -188,9 +190,29 @@ class DaemonServer:
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         request_read_timeout_ms: int = DEFAULT_REQUEST_READ_TIMEOUT_MS,
+        response_write_timeout_ms: int = DEFAULT_RESPONSE_WRITE_TIMEOUT_MS,
     ) -> None:
-        if request_read_timeout_ms <= 0:
-            raise ValueError("request_read_timeout_ms must be positive")
+        max_request_bytes = validate_positive_int(
+            "max_request_bytes",
+            max_request_bytes,
+        )
+        max_response_bytes = validate_positive_int(
+            "max_response_bytes",
+            max_response_bytes,
+        )
+        # Zero is allowed so E2E tests can exercise immediate BusyError paths.
+        max_connections = _validate_non_negative_int(
+            "max_connections",
+            max_connections,
+        )
+        request_read_timeout_ms = validate_positive_int(
+            "request_read_timeout_ms",
+            request_read_timeout_ms,
+        )
+        response_write_timeout_ms = validate_positive_int(
+            "response_write_timeout_ms",
+            response_write_timeout_ms,
+        )
 
         resolved_socket_path = resolve_socket_path(socket_path)
         self.socket_path = resolved_socket_path
@@ -199,6 +221,7 @@ class DaemonServer:
         self.max_response_bytes = max_response_bytes
         self.max_connections = max_connections
         self.request_read_timeout_ms = request_read_timeout_ms
+        self.response_write_timeout_ms = response_write_timeout_ms
         self.runtime = DaemonRuntime(socket_path=resolved_socket_path)
         register_default_jobs(self.runtime.jobs)
         self.gateway = DaemonGateway(self.registry, self.runtime)
@@ -280,23 +303,21 @@ class DaemonServer:
         if task is not None:
             self._client_tasks.add(task)
 
-        if self.runtime.status == "stopping":
-            await self._write_immediate_error(writer, ShutdownError())
-            if task is not None:
-                self._client_tasks.discard(task)
-            return
-
-        if self._active_connections >= self.max_connections:
-            await self._write_immediate_error(writer, BusyError())
-            if task is not None:
-                self._client_tasks.discard(task)
-            return
-
-        self._active_connections += 1
         try:
-            await self._process_client(reader, writer)
+            if self.runtime.status == "stopping":
+                await self._write_immediate_error(writer, ShutdownError())
+                return
+
+            if self._active_connections >= self.max_connections:
+                await self._write_immediate_error(writer, BusyError())
+                return
+
+            self._active_connections += 1
+            try:
+                await self._process_client(reader, writer)
+            finally:
+                self._active_connections -= 1
         finally:
-            self._active_connections -= 1
             if task is not None:
                 self._client_tasks.discard(task)
 
@@ -593,25 +614,83 @@ class DaemonServer:
             )
 
         bytes_out = 0
+        abort_writer = False
+        timeout_seconds = self.response_write_timeout_ms / 1000
+        deadline = time.monotonic() + timeout_seconds
         try:
             if raw_response:
                 writer.write(raw_response)
-                bytes_out = len(raw_response)
-                with contextlib.suppress(ConnectionError, BrokenPipeError):
-                    await writer.drain()
+                try:
+                    await asyncio.wait_for(
+                        writer.drain(),
+                        timeout=timeout_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    abort_writer = True
+                    self._log_response_write_timeout(response.request_id)
+                except (ConnectionError, BrokenPipeError, OSError):
+                    abort_writer = True
+                except asyncio.CancelledError:
+                    abort_writer = True
+                    raise
+                else:
+                    bytes_out = len(raw_response)
             return bytes_out, response
         finally:
-            await self._close_writer(writer)
+            await self._close_writer(
+                writer,
+                abort=abort_writer,
+                deadline=deadline,
+                request_id=response.request_id,
+            )
 
-    async def _close_writer(self, writer: asyncio.StreamWriter) -> None:
+    def _log_response_write_timeout(self, request_id: str) -> None:
+        LOGGER.warning(
+            "daemon response write timed out",
+            extra={
+                "diagnostic_event": "daemon_response_write_timeout",
+                "diagnostic_request_id": request_id,
+                "data": {
+                    "request_id": request_id,
+                    "timeout_ms": self.response_write_timeout_ms,
+                },
+            },
+        )
+
+    async def _close_writer(
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        abort: bool = False,
+        deadline: float | None = None,
+        request_id: str | None = None,
+    ) -> None:
         writer.close()
-        with contextlib.suppress(
-            ConnectionError,
-            BrokenPipeError,
-            OSError,
-            asyncio.CancelledError,
-        ):
-            await writer.wait_closed()
+        timeout_seconds = self.response_write_timeout_ms / 1000
+        if abort:
+            _abort_writer_transport(writer)
+            close_timeout = timeout_seconds
+        elif deadline is None:
+            close_timeout = timeout_seconds
+        else:
+            close_timeout = deadline - time.monotonic()
+            if close_timeout <= 0:
+                _abort_writer_transport(writer)
+                if request_id is not None:
+                    self._log_response_write_timeout(request_id)
+                abort = True
+                close_timeout = timeout_seconds
+        try:
+            await asyncio.wait_for(
+                writer.wait_closed(),
+                timeout=close_timeout,
+            )
+        except asyncio.TimeoutError:
+            _abort_writer_transport(writer)
+            if not abort and request_id is not None:
+                self._log_response_write_timeout(request_id)
+        except (asyncio.CancelledError, ConnectionError, OSError):
+            _abort_writer_transport(writer)
 
     async def _write_immediate_error(
         self,
@@ -700,6 +779,19 @@ def _request_id_for_response(
     if prepared_request is None:
         return fallback_request_id
     return prepared_request.request.request_id
+
+
+def _validate_non_negative_int(name: str, value: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _abort_writer_transport(writer: asyncio.StreamWriter) -> None:
+    transport = getattr(writer, "transport", None)
+    abort = getattr(transport, "abort", None)
+    if callable(abort):
+        abort()
 
 
 async def run_daemon(

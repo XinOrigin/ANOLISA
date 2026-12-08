@@ -37,6 +37,29 @@ def fingerprint(value, text=None):
     return actual if actual is not None else value if valid else None
 
 
+def _require_dict(value, message, *, allow_none=False):
+    if value is None and allow_none:
+        return {}
+    if not isinstance(value, dict):
+        raise ReportError(message)
+    return value
+
+
+def _first_not_none(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _optional_text(value, layer, index, field, default="unknown"):
+    if value is None or value == "":
+        return default
+    if not isinstance(value, str):
+        raise ReportError(f"{layer.upper()} 行 {index} 的 {field} 必须是字符串")
+    return value
+
+
 def text_field(value, layer, index, field, default=None):
     if value is None and default is not None:
         return default
@@ -70,11 +93,17 @@ def aggregate_row(layer, side, category, values, mode="unknown", tokenizer="unkn
 
 
 def legacy_l1(doc):
+    doc = _require_dict(doc, "L1 legacy 输入必须是 JSON 对象")
     rows = []
-    source = doc.get("legacy_estimates") or doc
-    for category, values in (source.get("canonical") or {}).items():
-        if not isinstance(values, dict):
-            raise ReportError("L1 legacy canonical 必须是对象")
+    source = (
+        _require_dict(doc.get("legacy_estimates"), "L1 legacy_estimates 必须是对象", allow_none=True)
+        or doc
+    )
+    canonical = _require_dict(
+        source.get("canonical"), "L1 legacy canonical 必须是对象", allow_none=True
+    )
+    for category, values in canonical.items():
+        values = _require_dict(values, "L1 legacy canonical 必须是对象")
         row = aggregate_row("l1", "tokenless", category, {}, "legacy-estimate", "bytes/4")
         value = number(values.get("savings_pct"))
         if value is not None and value > 100:
@@ -87,17 +116,19 @@ def legacy_l1(doc):
 
 
 def legacy_l2(doc):
+    doc = _require_dict(doc, "L2 legacy 输入必须是 JSON 对象")
     rows = []
     if not isinstance(doc.get("categories"), list):
         raise ReportError("L2 输入缺少 rows 或 categories")
-    mode = (doc.get("summary") or {}).get("mode") or "unknown"
+    summary_doc = _require_dict(doc.get("summary"), "L2 summary 必须是对象", allow_none=True)
+    mode = _optional_text(summary_doc.get("mode"), "l2", 0, "mode", "unknown")
     for index, category in enumerate(doc["categories"]):
+        category = _require_dict(category, f"L2 行 {index} 的 category 项必须是对象")
         label = text_field(category.get("category"), "l2", index, "category")
         for side in ("tokenless", "headroom"):
             values = category.get(side)
             if values is not None:
-                if not isinstance(values, dict):
-                    raise ReportError(f"L2 行 {index} 的 {side} 汇总必须是对象")
+                values = _require_dict(values, f"L2 行 {index} 的 {side} 汇总必须是对象")
                 row = aggregate_row(
                     "l2",
                     side,
@@ -123,35 +154,46 @@ def resolve_text(doc, raw, field):
     return text
 
 
-def joined_flags(value, layer, index, field):
+def joined_flags(value, layer, index, field, default="unknown"):
     if value is None:
-        return "unknown"
+        return default
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ReportError(f"{layer.upper()} 行 {index} 的 {field} 必须是字符串数组")
-    return " + ".join(value) or "unknown"
+    return " + ".join(value) or default
 
 
 def l1(path):
-    doc = read_json(path)
+    doc = _require_dict(read_json(path), "L1 输入必须是 JSON 对象")
     domain_report = "component_domains" in doc or "headline_tokenizer" in doc
-    source = doc.get("component_domains", doc)
-    if not isinstance(source.get("rows"), list):
-        if isinstance(doc.get("canonical"), dict) or isinstance(doc.get("legacy_estimates"), dict):
+    raw_domains = doc.get("component_domains")
+    source = (
+        doc
+        if raw_domains is None
+        else _require_dict(raw_domains, "L1 输入的 component_domains 必须是对象")
+    )
+    rows_value = source.get("rows")
+    if rows_value is None:
+        if doc.get("canonical") is not None or doc.get("legacy_estimates") is not None:
             return legacy_l1(doc)
         raise ReportError("L1 输入缺少 rows；请使用组件测量 JSON 或 legacy canonical")
+    if not isinstance(rows_value, list):
+        raise ReportError("L1 输入的 rows 必须是数组")
     result = []
-    for index, raw in enumerate(source["rows"]):
-        if not isinstance(raw, dict):
-            raise ReportError(f"L1 行 {index} 必须是对象")
-        case = raw.get("case") or {}
-        if not isinstance(case, dict):
-            raise ReportError(f"L1 行 {index} 的 case 必须是对象")
+    for index, raw in enumerate(rows_value):
+        raw = _require_dict(raw, f"L1 行 {index} 必须是对象")
+        case = _require_dict(raw.get("case"), f"L1 行 {index} 的 case 必须是对象", allow_none=True)
         reference = "sample_id" in raw and "case" not in raw and not domain_report
-        text, output = case.get("input", raw.get("input")), raw.get("output")
+        text, output = _first_not_none(case.get("input"), raw.get("input")), raw.get("output")
         before, after = count(raw.get("tokens_before")), count(raw.get("tokens_after"))
-        mode = text_field(case.get("mode", raw.get("mode")), "l1", index, "mode", "unknown")
-        sample = text_field(case.get("id", raw.get("sample_id")), "l1", index, "sample")
-        dataset = text_field(doc.get("set", source.get("set")), "l1", index, "set", "component")
+        mode = text_field(
+            _first_not_none(case.get("mode"), raw.get("mode")), "l1", index, "mode", "unknown"
+        )
+        sample = text_field(
+            _first_not_none(case.get("id"), raw.get("sample_id")), "l1", index, "sample"
+        )
+        dataset = text_field(
+            _first_not_none(doc.get("set"), source.get("set")), "l1", index, "set", "component"
+        )
         milliseconds = raw.get("latency_ms")
         if isinstance(milliseconds, dict):
             milliseconds = milliseconds.get("p50")
@@ -161,24 +203,38 @@ def l1(path):
             "headroom" if reference else "tokenless",
             mode,
             sample,
-            text_field(case.get("domain", raw.get("domain")), "l1", index, "domain", "unknown"),
+            text_field(
+                _first_not_none(case.get("domain"), raw.get("domain")),
+                "l1",
+                index,
+                "domain",
+                "unknown",
+            ),
             before,
             after,
-            input_hash=fingerprint(raw.get("input_sha256", raw.get("payload_hash")), text),
-            output_hash=fingerprint(raw.get("output_sha256", raw.get("output_hash")), output),
+            input_hash=fingerprint(
+                _first_not_none(raw.get("input_sha256"), raw.get("payload_hash")), text
+            ),
+            output_hash=fingerprint(
+                _first_not_none(raw.get("output_sha256"), raw.get("output_hash")), output
+            ),
             dataset=dataset,
             tokenizer=text_field(
-                raw.get("tokenizer")
-                or source.get("headline_tokenizer")
-                or doc.get("headline_tokenizer"),
+                _first_not_none(
+                    raw.get("tokenizer"),
+                    source.get("headline_tokenizer"),
+                    doc.get("headline_tokenizer"),
+                ),
                 "l1",
                 index,
                 "tokenizer",
                 "o200k_base",
             ),
-            disposition=raw.get("disposition", "unknown"),
-            recovery=raw.get("retention_form", "unknown"),
-            mechanism=raw.get("mechanism", raw.get("entry", "unknown")),
+            disposition=_optional_text(raw.get("disposition"), "l1", index, "disposition"),
+            recovery=_optional_text(raw.get("retention_form"), "l1", index, "retention_form"),
+            mechanism=_optional_text(
+                _first_not_none(raw.get("mechanism"), raw.get("entry")), "l1", index, "mechanism"
+            ),
             latency_ms=measured_latency,
             facts=facts(raw.get("facts")),
         )
@@ -188,21 +244,34 @@ def l1(path):
 
 
 def l2(path):
-    doc = read_json(path)
-    if not isinstance(doc.get("rows"), list):
+    doc = _require_dict(read_json(path), "L2 输入必须是 JSON 对象")
+    rows_value = doc.get("rows")
+    if rows_value is None:
         return legacy_l2(doc)
+    if not isinstance(rows_value, list):
+        raise ReportError("L2 输入的 rows 必须是数组")
     result = []
-    for index, entry in enumerate(doc["rows"]):
-        if not isinstance(entry, dict) or not isinstance(entry.get("row"), dict):
-            raise ReportError(f"L2 行 {index} 的 row 必须是对象")
-        raw = entry["row"]
-        post = (raw.get("entry") or {}).get("post_tool") or {}
+    for index, entry in enumerate(rows_value):
+        entry = _require_dict(entry, f"L2 行 {index} 的 row 必须是对象")
+        raw = _require_dict(entry.get("row"), f"L2 行 {index} 的 row 必须是对象")
+        raw_entry = _require_dict(
+            raw.get("entry"), f"L2 行 {index} 的 entry 必须是对象", allow_none=True
+        )
+        post = _require_dict(
+            raw_entry.get("post_tool"), f"L2 行 {index} 的 post_tool 必须是对象", allow_none=True
+        )
         side = entry.get("side")
         if side not in ("tokenless", "headroom"):
             raise ReportError("L2 side 必须明确为 tokenless/headroom")
         mode = text_field(entry.get("mode"), "l2", index, "mode", "unknown")
         if side == "headroom":
             mode = "router"
+        entry_kind = _optional_text(
+            entry.get("entry_kind"), "l2", index, "entry_kind", "ContentRouter"
+        )
+        applied = joined_flags(
+            post.get("applied_operations"), "l2", index, "applied_operations", ""
+        )
         row = Row(
             "l2",
             side,
@@ -214,10 +283,9 @@ def l2(path):
             input_hash=fingerprint(raw.get("payload_hash"), resolve_text(doc, raw, "input")),
             output_hash=fingerprint(raw.get("output_hash"), resolve_text(doc, raw, "output")),
             tokenizer="o200k_base",
-            disposition=post.get("disposition", "unknown"),
-            recovery=post.get("recoverability", "unknown"),
-            mechanism=" + ".join(post.get("applied_operations") or [])
-            or entry.get("entry_kind", "ContentRouter"),
+            disposition=_optional_text(post.get("disposition"), "l2", index, "disposition"),
+            recovery=_optional_text(post.get("recoverability"), "l2", index, "recoverability"),
+            mechanism=applied or entry_kind,
             latency_ms=latency(raw.get("latency_s"), 1000),
             facts=facts([raw.get("retention_passed"), raw.get("retention_total")]),
         )
@@ -229,16 +297,17 @@ def l2(path):
                 raw.get("recoverability"), "l2", index, "recoverability", "unknown"
             )
             row.notes.append("参考侧未记录处理结果或恢复状态时保持未知，不从节省率推断")
-        if (entry.get("entry_kind") or "").startswith("explicit RTK"):
+        if entry_kind.startswith("explicit RTK"):
             row.notes.append("显式手动 RTK 路径，不代表默认执行前处理")
-            command = (raw.get("entry") or {}).get("command")
+            command = raw_entry.get("command")
             row.processing_condition = digest(command) if isinstance(command, str) else row.sample
+        latency_basis = _optional_text(raw.get("latency_basis"), "l2", index, "latency_basis", "")
         basis = {
             "production entry: runtime in-process + rtk wrapped-minus-raw": "生产入口计时：含运行时仲裁；命令改写另计包装执行减原执行耗时，含进程启动",
             "in-process": "进程内调用计时，不含进程启动、模型或网络",
             "worker-internal": "参考进程内内容分派计时，不含进程启动、管道传输或JSON封装",
             "wrapped-minus-raw wall clock": "包装执行减原执行耗时，包含包装器进程启动",
-        }.get(raw.get("latency_basis"), "具体计时范围未记录或无法识别；不同路径时延不可直接排名")
+        }.get(latency_basis, "具体计时范围未记录或无法识别；不同路径时延不可直接排名")
         row.notes.append(basis)
         result.append(row)
     return result
@@ -246,8 +315,13 @@ def l2(path):
 
 def conversation_hash(document):
     """与外部测题计划使用同一会话展示规则；不把 JSON 转义文本重复计入。"""
+    document = _require_dict(document, "L3 会话必须是 JSON 对象")
+    messages = document.get("messages", [])
+    if not isinstance(messages, list):
+        raise ReportError("L3 会话的 messages 必须是数组")
     parts = []
-    for index, message in enumerate(document.get("messages", []), 1):
+    for index, message in enumerate(messages, 1):
+        message = _require_dict(message, f"L3 会话消息 {index} 必须是对象")
         header = f"[message {index}] role={message.get('role')}"
         for key in ("name", "tool_call_id"):
             if message.get(key):
@@ -273,37 +347,51 @@ def conversation_hash(document):
 
 def l3(path):
     path = Path(path)
-    doc = read_json(path)
+    doc = _require_dict(read_json(path), "L3 输入必须是 JSON 对象")
     if not isinstance(doc.get("scenarios"), list):
         raise ReportError("L3 输入缺少 scenarios；请使用 report.json")
     lifecycle_path = path.with_name("lifecycle.json")
     lifecycle = read_json(lifecycle_path) if lifecycle_path.is_file() else {}
     # 不存在详细过程文件时保留测量结果，但不套用无法核实的模型测题分数。
-    entries = lifecycle.get("rows", []) if isinstance(lifecycle, dict) else lifecycle
+    if isinstance(lifecycle, dict):
+        entries = lifecycle.get("rows", [])
+        if not isinstance(entries, list):
+            raise ReportError("L3 生命周期文件的 rows 必须是数组")
+    elif isinstance(lifecycle, list):
+        entries = lifecycle
+    else:
+        raise ReportError("L3 生命周期文件必须是对象或数组")
     hashes, output_hashes = {}, {}
-    for item in entries:
-        if isinstance(item, dict) and isinstance(item.get("input"), dict):
-            key = (
-                item.get("suite"),
-                item.get("scenario"),
-                item.get("side"),
-                item.get("mode_id"),
-            )
-            if key in hashes:
-                raise ReportError("L3 生命周期样本标识重复，不能覆盖前一条输入指纹")
-            hashes[key] = conversation_hash(item["input"])
-            if isinstance(item.get("output"), dict):
-                output_hashes[key] = conversation_hash(item["output"])
+    for item_index, item in enumerate(entries):
+        item = _require_dict(item, f"L3 生命周期行 {item_index} 必须是对象")
+        raw_input = item.get("input")
+        if raw_input is None:
+            continue
+        raw_input = _require_dict(raw_input, f"L3 生命周期行 {item_index} 的 input 必须是对象")
+        key = tuple(item.get(field) for field in ("suite", "scenario", "side", "mode_id"))
+        if any(value is not None and not isinstance(value, str) for value in key):
+            raise ReportError(f"L3 生命周期行 {item_index} 的样本标识字段必须是字符串")
+        if key in hashes:
+            raise ReportError("L3 生命周期样本标识重复，不能覆盖前一条输入指纹")
+        hashes[key] = conversation_hash(raw_input)
+        raw_output = item.get("output")
+        if raw_output is not None:
+            raw_output = _require_dict(raw_output, f"L3 生命周期行 {item_index} 的 output 必须是对象")
+            output_hashes[key] = conversation_hash(raw_output)
     result = []
-    primary_mode = (doc.get("summary") or {}).get("tokenless_mode")
+    summary_doc = _require_dict(doc.get("summary"), "L3 summary 必须是对象", allow_none=True)
+    primary_mode = summary_doc.get("tokenless_mode")
     companion_mode = lifecycle.get("tokenless_mode") if isinstance(lifecycle, dict) else None
+    if primary_mode is not None:
+        primary_mode = text_field(primary_mode, "l3", 0, "tokenless_mode")
+    if companion_mode is not None:
+        companion_mode = text_field(companion_mode, "l3", 0, "tokenless_mode")
     if primary_mode and companion_mode and primary_mode != companion_mode:
         raise ReportError("L3 主报告与生命周期恢复模式不一致")
-    mode = text_field(primary_mode or companion_mode, "l3", 0, "tokenless_mode", "unknown")
+    mode = _first_not_none(primary_mode, companion_mode) or "unknown"
     source_run = digest(json.dumps(doc, sort_keys=True, ensure_ascii=False))
     for index, raw in enumerate(doc["scenarios"]):
-        if not isinstance(raw, dict):
-            raise ReportError(f"L3 行 {index} 必须是对象")
+        raw = _require_dict(raw, f"L3 行 {index} 必须是对象")
         identity = (
             text_field(raw.get("suite"), "l3", index, "suite", "scenario"),
             text_field(raw.get("scenario"), "l3", index, "scenario"),
@@ -311,7 +399,15 @@ def l3(path):
         sample = "/".join(identity)
         before = count(raw.get("tokens_before"))
         tl_mode = mode
-        details = raw.get("tokenless_lifecycle") or {}
+        details = _require_dict(
+            raw.get("tokenless_lifecycle"),
+            f"L3 行 {index} 的 tokenless_lifecycle 必须是对象",
+            allow_none=True,
+        )
+        tokenless_ops = joined_flags(details.get("operations"), "l3", index, "operations", "")
+        headroom_strategies = joined_flags(
+            raw.get("headroom_strategies"), "l3", index, "headroom_strategies", ""
+        )
         candidates = [
             (
                 "tokenless",
@@ -357,9 +453,7 @@ def l3(path):
                 recovery=joined_flags(details.get("recoverability"), "l3", index, "recoverability")
                 if side == "tokenless"
                 else "unknown",
-                mechanism=" + ".join(details.get("operations") or [])
-                if side == "tokenless"
-                else " + ".join(raw.get("headroom_strategies") or []),
+                mechanism=tokenless_ops if side == "tokenless" else headroom_strategies,
                 latency_ms=latency(raw.get(time_key)),
                 facts=facts(raw.get(fact_key)),
             )

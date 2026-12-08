@@ -6,6 +6,42 @@ import sys
 
 from .model import ReportError, count, number, read_json
 
+_METRIC_FIELDS = (
+    "semantic_retention",
+    "task_retention",
+    "task_solve_original",
+    "task_solve_compressed",
+    "accuracy_original",
+    "latency_paired_diff_s",
+    "mcnemar",
+)
+
+
+def _is_sha256(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _require_dict(value, message, *, allow_none=False):
+    if value is None and allow_none:
+        return {}
+    if not isinstance(value, dict):
+        raise ReportError(message)
+    return value
+
+
+def _require_identity(item, context):
+    values = []
+    for field in ("row_id", "side", "variant"):
+        value = item.get(field)
+        if not isinstance(value, str) or not value:
+            raise ReportError(f"{context} 的 {field} 必须是非空字符串")
+        values.append(value)
+    return tuple(values)
+
 
 def confidence_interval(value):
     if value is None:
@@ -22,8 +58,11 @@ def attach(rows, directories):
     """缺少本输入的测题结果时仍生成离线报告，但明确标注未测。"""
     matched, seen, used = {}, {}, set()
     for directory_index, (layer, path) in enumerate(directories, 1):
-        plan = read_json(path / "plan.json")
-        stats = read_json(path / "stats.json")
+        prefix = f"{layer.upper()} 模型目录 {directory_index}"
+        plan = _require_dict(read_json(path / "plan.json"), f"{prefix} 的 plan.json 必须是对象")
+        stats = _require_dict(
+            read_json(path / "stats.json"), f"{prefix} 的 stats.json 必须是对象"
+        )
         if plan.get("layer") != layer or stats.get("layer") != layer:
             raise ReportError("模型测题计划与统计的层不一致")
         provenance = None
@@ -31,33 +70,56 @@ def attach(rows, directories):
             provenance = plan.get("source_run")
             for name, document in (("plan", plan), ("stats", stats)):
                 source = document.get("source_run")
-                if source is not None and (
-                    not isinstance(source, str)
-                    or len(source) != 64
-                    or any(char not in "0123456789abcdef" for char in source)
-                ):
-                    raise ReportError(
-                        f"L3 模型目录 {directory_index} 的 {name}.source_run 格式无效"
-                    )
+                if source is not None and not _is_sha256(source):
+                    raise ReportError(f"{prefix} 的 {name}.source_run 格式无效")
             if provenance != stats.get("source_run"):
-                raise ReportError(f"L3 模型目录 {directory_index} 的 plan/stats.source_run 不一致")
+                raise ReportError(f"{prefix} 的 plan/stats.source_run 不一致")
+        units = plan.get("units", [])
+        if not isinstance(units, list):
+            raise ReportError(f"{prefix} 的 plan.units 必须是数组")
         originals = {}
-        for unit in plan.get("units", []):
-            key = unit.get("row_id"), unit.get("side"), unit.get("variant")
+        for unit_index, unit in enumerate(units):
+            context = f"{prefix} 的 plan.units[{unit_index}]"
+            unit = _require_dict(unit, f"{context} 必须是对象")
+            key = _require_identity(unit, context)
             if key in originals:
                 raise ReportError("模型测题计划的样本标识重复")
-            originals[key] = unit.get("original"), unit.get("compressed")
-        for row in stats.get("rows", []):
-            key = row.get("row_id"), row.get("side"), row.get("variant")
-            original, compressed = originals.get(key, (None, None))
-            if not isinstance(original, str) or len(original) != 64:
+            original = unit.get("original")
+            compressed = unit.get("compressed")
+            if not _is_sha256(original):
+                raise ReportError(f"{context} 的 original 指纹格式无效")
+            if compressed is not None and not _is_sha256(compressed):
+                raise ReportError(f"{context} 的 compressed 指纹格式无效")
+            originals[key] = original, compressed
+        stat_rows = stats.get("rows", [])
+        if not isinstance(stat_rows, list):
+            raise ReportError(f"{prefix} 的 stats.rows 必须是数组")
+        for row_index, item in enumerate(stat_rows):
+            context = f"{prefix} 的 stats.rows[{row_index}]"
+            item = _require_dict(item, f"{context} 必须是对象")
+            key = _require_identity(item, context)
+            if key not in originals:
                 raise ReportError("模型测题统计不能绑定实际输入")
+            original, compressed = originals[key]
+            raw_conditions = _require_dict(
+                item.get("conditions", {}), f"{context} 的 conditions 必须是对象"
+            )
+            for name, measured in raw_conditions.items():
+                if not name:
+                    raise ReportError(f"{context} 的条件名必须是非空字符串")
+                measured = _require_dict(measured, f"{context} 的条件项必须是对象")
+                for metric_field in _METRIC_FIELDS:
+                    _require_dict(
+                        measured.get(metric_field),
+                        f"{context} 的 {metric_field} 必须是对象",
+                        allow_none=True,
+                    )
             base_key = layer, *key, original, compressed
             seen.setdefault(base_key, set()).add(provenance)
             lookup = *base_key, provenance
             if lookup in matched:
                 raise ReportError("同一个测题输入重复导入")
-            matched[lookup] = row, directory_index
+            matched[lookup] = item, directory_index
     import_notes = {
         "模型测题作答不完整，保持率不作为完整成绩",
         "模型测题缺来源运行标识；不绑定或发布成绩",
@@ -89,9 +151,11 @@ def attach(rows, directories):
             row.notes.append("模型测题缺来源运行标识；不绑定或发布成绩")
             continue
         conditions = {}
+        saw_incomplete = False
         for name, measured in candidate.get("conditions", {}).items():
             missing = count(measured.get("missing_pairs"))
             if missing is None or missing > 0:
+                saw_incomplete = True
                 note = "模型测题作答不完整，保持率不作为完整成绩"
                 if note not in row.notes:
                     row.notes.append(note)
@@ -122,7 +186,8 @@ def attach(rows, directories):
                 if value is not None and not 0 <= value <= 1:
                     raise ReportError("模型保持率或答对率超出有效范围")
         row.semantic = conditions
-        used.add(directory_index)
+        if conditions or saw_incomplete:
+            used.add(directory_index)
     for directory_index, (layer, _) in enumerate(directories, 1):
         if directory_index not in used:
             print(

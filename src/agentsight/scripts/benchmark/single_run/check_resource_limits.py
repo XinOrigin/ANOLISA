@@ -31,6 +31,18 @@ LIMITS = {
 }
 
 
+def finite_number(value: Any) -> int | float | None:
+    """Return value when it is a finite non-boolean int or float, else None."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return value
+
+
 def evaluate(summary: Any) -> tuple[bool, str]:
     """Reject invalid evidence before accepting measurements within the limits."""
     if not isinstance(summary, dict):
@@ -56,15 +68,14 @@ def evaluate(summary: Any) -> tuple[bool, str]:
         if isinstance(actual, bool) or actual != expected:
             errors.append(f"Expected settings.{name} = {expected!r}, got {actual!r}.")
     window = run.get("measurement_window")
-    if not isinstance(window, dict) or not all(
-        type(window.get(key)) in (int, float) and math.isfinite(window[key])
-        for key in ("start", "end")
-    ):
+    start = finite_number(window.get("start")) if isinstance(window, dict) else None
+    end = finite_number(window.get("end")) if isinstance(window, dict) else None
+    if start is None or end is None:
         errors.append("Missing or invalid load measurement window.")
-    elif not math.isclose(
-        window["end"] - window["start"], duration, rel_tol=0, abs_tol=1e-6
-    ):
-        errors.append(f"The measured load window must span {duration} seconds.")
+    else:
+        span = finite_number(end - start)
+        if span is None or not math.isclose(span, duration, rel_tol=0, abs_tol=1e-6):
+            errors.append(f"The measured load window must span {duration} seconds.")
 
     lines = [
         "### AgentSight resource limits",
@@ -76,18 +87,14 @@ def evaluate(summary: Any) -> tuple[bool, str]:
         "|---|---:|---:|---|",
     ]
     for key, (label, maximum, unit) in LIMITS.items():
-        value = run.get(key)
-        numeric = (
-            type(value) in (int, float)
-            and (not isinstance(value, float) or math.isfinite(value))
-            and value >= 0
-        )
-        passed = numeric and value <= maximum
-        observed = f"{value} {unit}" if numeric else "INVALID"
+        value = finite_number(run.get(key))
+        is_numeric = value is not None and value >= 0
+        passed = is_numeric and value <= maximum
+        observed = f"{value} {unit}" if is_numeric else "INVALID"
         lines.append(
             f"| {label} | {observed} | {maximum} {unit} | {'PASS' if passed else 'FAIL'} |"
         )
-        if not numeric:
+        if not is_numeric:
             errors.append(f"Missing or invalid metric: runs.run.{key}.")
         elif not passed:
             errors.append(f"{label} exceeds its limit: {value} {unit} > {maximum} {unit}.")
@@ -107,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         passed, text = evaluate(json.loads(args.summary.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, OverflowError) as error:
         passed = False
         text = f"### AgentSight resource limits\n\nResult: FAIL\n\n{error}\n"
     print(text, end="")

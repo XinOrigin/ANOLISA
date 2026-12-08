@@ -5,12 +5,37 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 from benchmark_stats import numeric, percentile
-from check_resource_limits import LIMITS
+from check_resource_limits import LIMITS, finite_number
 from collect_metrics import read_internal_metrics
+
+
+def exact_exit_code(value: Any) -> int | None:
+    """Return an exact integer process exit code, rejecting booleans and non-ints."""
+    return value if type(value) is int else None
+
+
+def _sanitize_json(value: Any) -> Any:
+    """Replace non-finite floats recursively with None for strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _sanitize_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(item) for item in value]
+    return value
+
+
+def _iter_checked_csv_lines(handle: Iterable[str]) -> Iterator[str]:
+    """Yield CSV lines while rejecting embedded NUL bytes on Python 3.11+."""
+    for line in handle:
+        if "\x00" in line:
+            raise csv.Error("NUL byte in metrics.csv")
+        yield line
 
 
 def _read_json_object(path: Path) -> tuple[dict[str, Any], bool]:
@@ -83,18 +108,45 @@ def resource_stats(rows: list[dict[str, str]], start: float, end: float) -> dict
         cpu_seconds += value / 100 * overlap
         covered += overlap
         previous_end = interval_end
+    rss_average = sum(rss) / len(rss) if rss else None
+    rss_peak = max(rss) if rss else None
+    cpu_average = cpu_seconds / covered * 100 if covered else None
+    cpu_p95 = percentile(cpu)
+    cpu_peak = max(cpu) if cpu else None
+    cpu_total = cpu_seconds if cpu else None
+    rss_finite = (
+        rss_average is not None
+        and math.isfinite(rss_average)
+        and rss_peak is not None
+        and math.isfinite(rss_peak)
+    )
+    cpu_finite = (
+        cpu_average is not None
+        and math.isfinite(cpu_average)
+        and cpu_p95 is not None
+        and math.isfinite(cpu_p95)
+        and cpu_peak is not None
+        and math.isfinite(cpu_peak)
+        and cpu_total is not None
+        and math.isfinite(cpu_total)
+        and math.isfinite(covered)
+    )
     return {
-        "rss_average_mib": sum(rss) / len(rss) if rss else None,
-        "rss_peak_mib": max(rss) if rss else None,
+        "rss_average_mib": (
+            rss_average if rss_average is not None and math.isfinite(rss_average) else None
+        ),
+        "rss_peak_mib": rss_peak if rss_peak is not None and math.isfinite(rss_peak) else None,
         "samples": len(rss),
-        "rss_samples_valid": rss_complete and bool(rss),
-        "cpu_average_pct": cpu_seconds / covered * 100 if covered else None,
-        "cpu_p95_pct": percentile(cpu),
-        "cpu_peak_pct": max(cpu) if cpu else None,
-        "cpu_seconds": cpu_seconds if cpu else None,
+        "rss_samples_valid": rss_complete and rss_finite,
+        "cpu_average_pct": (
+            cpu_average if cpu_average is not None and math.isfinite(cpu_average) else None
+        ),
+        "cpu_p95_pct": cpu_p95 if cpu_p95 is not None and math.isfinite(cpu_p95) else None,
+        "cpu_peak_pct": cpu_peak if cpu_peak is not None and math.isfinite(cpu_peak) else None,
+        "cpu_seconds": cpu_total if cpu_total is not None and math.isfinite(cpu_total) else None,
         "cpu_samples": len(cpu),
-        "cpu_measurement_seconds": covered,
-        "cpu_samples_valid": complete and bool(cpu),
+        "cpu_measurement_seconds": covered if math.isfinite(covered) else None,
+        "cpu_samples_valid": complete and cpu_finite,
     }
 
 
@@ -150,10 +202,10 @@ def counter_phase_deltas(
     return phases
 
 
-def drops_require_failure(probe_drop_phases: dict[str, dict[str, float]]) -> bool:
+def drops_require_failure(probe_drop_phases: dict[str, dict[str, float | None]]) -> bool:
     """Only pre-load drops are informational; every other attribution remains fatal."""
     return any(
-        phases[phase] > 0
+        phases[phase] is None or phases[phase] > 0
         for phases in probe_drop_phases.values()
         for phase in ("load", "tail", "unattributed")
     )
@@ -179,9 +231,23 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         "ring_buffer_dropped": [],
         "channel_dropped": [],
     }
-    final_metrics = read_internal_metrics(directory / "internal-metrics.prom")
+    prom_path = directory / "internal-metrics.prom"
+    final_metrics: dict[str, str] = {}
+    final_metrics_invalid = False
+    if prom_path.exists():
+        try:
+            raw_prom = prom_path.read_bytes()
+            if b"\x00" in raw_prom:
+                raise ValueError("NUL byte in internal-metrics.prom")
+            raw_prom.decode("utf-8")
+            final_metrics = read_internal_metrics(prom_path)
+        except (OSError, UnicodeError, ValueError):
+            final_metrics = {}
+            final_metrics_invalid = True
     baseline_metrics, baseline_invalid = _read_json_object(directory / "metrics-baseline.json")
-    invalid_counters: set[str] = set(drop_samples) if baseline_invalid else set()
+    invalid_counters: set[str] = (
+        set(drop_samples) if (baseline_invalid or final_metrics_invalid) else set()
+    )
     for key in drop_samples:
         value = numeric(final_metrics.get(key))
         if value is not None and value >= 0:
@@ -195,9 +261,15 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
             invalid_counters.add(key)
     counter_samples = {"eviction_count": evictions, **drop_samples}
     metrics = directory / "metrics.csv"
+    metrics_invalid = False
     if metrics.exists():
-        with metrics.open(newline="") as handle:
-            rows = list(csv.DictReader(handle))
+        try:
+            with metrics.open(encoding="utf-8", newline="") as handle:
+                parsed_rows = list(csv.DictReader(_iter_checked_csv_lines(handle)))
+        except (OSError, UnicodeError, csv.Error):
+            metrics_invalid = True
+        else:
+            rows = parsed_rows
             for row in rows:
                 alive.append(row.get("process_alive") == "1")
                 for key, values in counter_samples.items():
@@ -209,7 +281,9 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
                             values.append(value)
     window = read_json(directory / "agents/start.json")
     start, end = numeric(window.get("start")), numeric(window.get("end"))
-    window_valid = start is not None and end is not None and end > start
+    window_valid = (
+        start is not None and end is not None and end > start and math.isfinite(end - start)
+    )
     probe_drop_phases = {
         key: counter_phase_deltas(
             rows,
@@ -226,7 +300,9 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     tail = resource_stats(rows, end, math.inf) if window_valid else None
     average, peak = resources["rss_average_mib"], resources["rss_peak_mib"]
     resource_error = None
-    if not window_valid:
+    if metrics_invalid:
+        resource_error = "unreadable or corrupt metrics.csv"
+    elif not window_valid:
         resource_error = "missing or invalid load measurement window"
     elif invalid_counters:
         resource_error = "invalid internal counter samples: " + ", ".join(sorted(invalid_counters))
@@ -271,7 +347,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         preflight_count = 0 if clients_ready_bad else len(request_ids)
         expected = (sent if type(sent) is int and sent > 0 else 0) + preflight_count
         llm_events = ffi.get("llm_events", 0)
-        if ffi.get("completed") is not True or worker.get("trace_returncode") != 0:
+        if ffi.get("completed") is not True or exact_exit_code(worker.get("trace_returncode")) != 0:
             ffi_error = "FFI consumer did not finish successfully"
         elif clients_ready_bad:
             ffi_error = "invalid clients-ready artifact"
@@ -283,7 +359,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
             ffi_error = "FFI consumer queue dropped events"
     valid = (
         worker.get("status") == "complete"
-        and worker.get("returncode") == 0
+        and exact_exit_code(worker.get("returncode")) == 0
         and worker.get("trace_survived") is True
         and resource_error is None
         and alive
@@ -315,7 +391,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     if capture_counts["missing_count"] is None and isinstance(capture.get("missing_ids"), list):
         capture_counts["missing_count"] = len(capture["missing_ids"])
     status = worker.get("status", "not-run")
-    return {
+    result = {
         "source": source,
         "status": status if isinstance(status, str) else "not-run",
         "error": worker.get("error"),
@@ -350,6 +426,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         "ffi_dropped": numeric(final_metrics.get("ffi_dropped", "0")) if ffi is not None else None,
         "safety_stop": safety_stop or None,
     }
+    return _sanitize_json(result)
 
 
 def safety_message(record: dict[str, Any]) -> str:
@@ -363,13 +440,19 @@ def safety_message(record: dict[str, Any]) -> str:
         "free_disk": ("free disk", "<", 1024**3, "GiB"),
         "results_budget": ("results size", ">=", 1024**3, "GiB"),
     }
-    observed, limit = record.get("observed"), record.get("limit")
-    if reason not in dimensions or not all(
-        isinstance(value, (int, float)) for value in (observed, limit)
-    ):
+    observed = finite_number(record.get("observed"))
+    limit = finite_number(record.get("limit"))
+    if not isinstance(reason, str) or reason not in dimensions or observed is None or limit is None:
         return str(reason)
     title, operator, divisor, unit = dimensions[reason]
-    return f"{title} {observed / divisor:.2f} {unit} {operator} {limit / divisor:.2f} {unit}"
+    try:
+        scaled_observed = observed / divisor
+        scaled_limit = limit / divisor
+    except (OverflowError, TypeError, ValueError):
+        return str(reason)
+    if not (math.isfinite(scaled_observed) and math.isfinite(scaled_limit)):
+        return str(reason)
+    return f"{title} {scaled_observed:.2f} {unit} {operator} {scaled_limit:.2f} {unit}"
 
 
 def reduction(before: float, after: float) -> dict[str, float | None]:
@@ -418,7 +501,7 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
             f"{LIMITS['rss_peak_mib'][1]} MiB; P95/peak CPU are diagnostic."
         ),
     ]
-    settings = read_json(output / "settings.json")
+    settings = _sanitize_json(read_json(output / "settings.json"))
     if settings:
         if settings.get("mode") == "ffi":
             lines.append(
@@ -550,7 +633,12 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
                 lines.append(f"{label} connection evictions: {run['connection_evictions']:.0f}")
     lines.append(f"Result: {'VALID' if valid else 'INVALID; do not infer a resource improvement'}")
     if error_file.exists():
-        lines.append(f"Error: {error_file.read_text(errors='replace').strip()}")
+        try:
+            lines.append(
+                f"Error: {error_file.read_text(encoding='utf-8', errors='replace').strip()}"
+            )
+        except OSError:
+            pass
     for label, run in runs.items():
         if run["error"]:
             lines.append(f"{label} error: {run['error']}")
@@ -558,25 +646,30 @@ def report(output: Path, sources: dict[str, dict[str, Any]]) -> bool:
                 for name in ("trace.log", "runner.log", "worker.log"):
                     log = output / label / name
                     if name in run["error"] and log.exists():
-                        lines.extend(log.read_text(errors="replace").splitlines()[-4:])
+                        try:
+                            lines.extend(
+                                log.read_text(encoding="utf-8", errors="replace").splitlines()[-4:]
+                            )
+                        except OSError:
+                            pass
     lines.append(f"Artifacts: {output}")
     text = "\n".join(lines) + "\n"
-    (output / "resource-report.txt").write_text(text)
+    (output / "resource-report.txt").write_text(text, encoding="utf-8")
+    summary_payload = _sanitize_json(
+        {
+            "valid": valid,
+            "runs": runs,
+            "comparison": comparison,
+            "rss_unit": "MiB",
+            "cpu_unit": "% of one logical CPU (100% = one logical CPU)",
+            "cpu_average_method": "time-weighted by interval overlap with the load window",
+            "comparison_order": list(runs),
+            "settings": settings,
+        }
+    )
     (output / "resource-summary.json").write_text(
-        json.dumps(
-            {
-                "valid": valid,
-                "runs": runs,
-                "comparison": comparison,
-                "rss_unit": "MiB",
-                "cpu_unit": "% of one logical CPU (100% = one logical CPU)",
-                "cpu_average_method": "time-weighted by interval overlap with the load window",
-                "comparison_order": list(runs),
-                "settings": settings,
-            },
-            indent=2,
-        )
-        + "\n"
+        json.dumps(summary_payload, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
     )
     print(text, end="", flush=True)
     return valid

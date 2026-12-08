@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
 import json
 import os
@@ -146,8 +147,20 @@ def cache_directory() -> Path:
 def check_cancel(directory: Path) -> None:
     """Let the privileged worker perform its own cleanup on a parent request."""
     path = directory / "cancel.json"
-    if path.exists():
-        raise Interrupted(json.loads(path.read_text())["signal"])
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeError):
+        raise Interrupted(int(signal.SIGTERM)) from None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise Interrupted(int(signal.SIGTERM)) from None
+    signum = payload.get("signal") if isinstance(payload, dict) else None
+    if type(signum) is not int or not (1 <= signum < 128):
+        signum = int(signal.SIGTERM)
+    raise Interrupted(signum)
 
 
 def wait_for_clients(directory: Path, runner: subprocess.Popen[bytes]) -> dict[str, Any]:
@@ -236,7 +249,14 @@ def worker(job_path: Path) -> int:
     result: dict[str, Any] = {"status": "failed", "returncode": 1, "trace_survived": False}
     configuration = job["config"]
     ffi = job.get("ffi", False)
-    configuration.setdefault("storage", {})["base_path"] = str(directory / "db")
+    if "storage" not in configuration:
+        storage: dict[str, Any] = {}
+        configuration["storage"] = storage
+    else:
+        storage = configuration["storage"]
+        if not isinstance(storage, dict):
+            raise TypeError("configuration storage must be a JSON object")
+    storage["base_path"] = str(directory / "db")
     config_path = directory / "config.json"
     write_json(config_path, configuration)
     total = next(
@@ -445,6 +465,43 @@ def render_ab_comparison(output: Path) -> tuple[Path | None, str | None]:
     return report_path, None
 
 
+def prepare_config(config: Any, args: Any) -> dict[str, Any]:
+    """Validate and apply benchmark overrides to the loaded AgentSight config."""
+    if not isinstance(config, dict):
+        raise TypeError("configuration must be a JSON object")
+    features = config.get("features")
+    if features is not None and not isinstance(features, dict):
+        raise TypeError("configuration features must be a JSON object")
+    sqlite_storage = features.get("sqlite_storage") if isinstance(features, dict) else None
+    if sqlite_storage is not None and not isinstance(sqlite_storage, dict):
+        raise TypeError("configuration features.sqlite_storage must be a JSON object")
+    if (
+        not args.ffi
+        and isinstance(sqlite_storage, dict)
+        and sqlite_storage.get("enabled", True) is False
+    ):
+        raise RuntimeError("capture validation requires features.sqlite_storage.enabled=true")
+    if "storage" in config and not isinstance(config["storage"], dict):
+        raise TypeError("configuration storage must be a JSON object")
+    if "runtime_limits" in config and not isinstance(config["runtime_limits"], dict):
+        raise TypeError("configuration runtime_limits must be a JSON object")
+
+    config["cmdline"] = {
+        "allow": [{"rule": ["*python*", "*agents.py", "--worker"], "agent_name": "BenchmarkAgent"}],
+        "deny": [],
+    }
+    config["https"], config["http"] = [], []
+    runtime_limits = config.setdefault("runtime_limits", {})
+    runtime_limits["connection_capacity"] = args.connection_capacity
+    if args.ring_buffer_mb is not None:
+        runtime_limits["ring_buffer_mb"] = args.ring_buffer_mb
+    if args.cpu_budget_percent is not None:
+        runtime_limits["cpu_budget_percent"] = args.cpu_budget_percent
+    elif runtime_limits.get("cpu_budget_percent") is None:
+        runtime_limits["cpu_budget_percent"] = 25
+    return config
+
+
 def main() -> int:
     """Prepare all inputs before measuring, then report and reclaim owned worktrees."""
     args = arguments(COMPONENT)
@@ -460,24 +517,9 @@ def main() -> int:
     privileged = os.geteuid() != 0 and not args.no_sudo
     if privileged and not shutil.which("sudo"):
         raise RuntimeError("sudo is required; --no-sudo requires eBPF capabilities")
-    config = json.loads(args.config.expanduser().read_text())
-    if (
-        not args.ffi
-        and config.get("features", {}).get("sqlite_storage", {}).get("enabled", True) is False
-    ):
-        raise RuntimeError("capture validation requires features.sqlite_storage.enabled=true")
-    config["cmdline"] = {
-        "allow": [{"rule": ["*python*", "*agents.py", "--worker"], "agent_name": "BenchmarkAgent"}],
-        "deny": [],
-    }
-    config["https"], config["http"] = [], []
-    config.setdefault("runtime_limits", {})["connection_capacity"] = args.connection_capacity
-    if args.ring_buffer_mb is not None:
-        config["runtime_limits"]["ring_buffer_mb"] = args.ring_buffer_mb
-    if args.cpu_budget_percent is not None:
-        config["runtime_limits"]["cpu_budget_percent"] = args.cpu_budget_percent
-    elif config["runtime_limits"].get("cpu_budget_percent") is None:
-        config["runtime_limits"]["cpu_budget_percent"] = 25
+    config = prepare_config(
+        json.loads(args.config.expanduser().read_text(encoding="utf-8")), args
+    )
     cache = cache_directory()
     ensure_python(cache, HERE, sys.argv[1:], run_logged, require_venv=privileged)
     output = (
@@ -632,10 +674,25 @@ def main() -> int:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             inputs.close()
-        except RuntimeError as error:
-            (output / "run-error.txt").write_text(str(error) + "\n")
+        except (OSError, RuntimeError) as error:
+            error_path = output / "run-error.txt"
+            if not error_path.exists():
+                try:
+                    error_path.write_text(str(error) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
             exit_code = exit_code or 1
-        if not report(output, sources):
+        try:
+            if not report(output, sources):
+                exit_code = exit_code or 1
+        except (OSError, UnicodeError, ValueError, csv.Error) as error:
+            print(f"warning: cannot generate resource report: {error}", file=sys.stderr)
+            error_path = output / "run-error.txt"
+            if not error_path.exists():
+                try:
+                    error_path.write_text(f"{error}\n", encoding="utf-8")
+                except OSError:
+                    pass
             exit_code = exit_code or 1
         for label in sources:
             report_path, error = render_metrics_report(
@@ -663,6 +720,13 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, Interrupted) as error:
+    except (
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        subprocess.CalledProcessError,
+        Interrupted,
+    ) as error:
         print(f"resource benchmark: {error}", file=sys.stderr)
         raise SystemExit(128 + error.signum if isinstance(error, Interrupted) else 1)

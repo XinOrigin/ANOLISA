@@ -118,11 +118,11 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             recursive=True,
         )
     ):
-        if f"{os.sep}logs{os.sep}" in path:
+        if "logs" in os.path.relpath(path, evals).split(os.sep):
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
-        m = re.search(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
+        m = re.fullmatch(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
         if not m:
             continue
         marker = ""
@@ -159,13 +159,26 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 f"cannot bind evaluation to current predictions: {path}; supply --runs, "
                 "or --allow-legacy for explicitly unverified historical reports"
             )
-        host = "unknown"
-        hm = re.search(r"(host\d)", path)
+        rel_host_dir = os.path.dirname(os.path.relpath(cell_root, evals))
+        if os.path.basename(rel_host_dir) == "eval":
+            rel_host_dir = os.path.dirname(rel_host_dir)
+        host_source = rel_host_dir or os.path.basename(os.path.normpath(run_root))
+        hm = re.search(r"(host\d+)", host_source)
         if hm:
             host = hm.group(1)
+        else:
+            fallback_host = os.path.basename(os.path.normpath(host_source))
+            host = (
+                fallback_host
+                if fallback_host and fallback_host not in (".", "..", os.sep)
+                else "unknown"
+            )
         try:
-            doc = json.load(open(path))
-        except (OSError, json.JSONDecodeError):
+            with open(path, encoding="utf-8") as report_file:
+                doc = json.load(report_file)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
             continue
         selected = selected_task_ids(run_dir)
         if selected is None and not allow_legacy:
@@ -249,7 +262,27 @@ def main():
     for r in reports:
         k = (r["repeat"], r["arm"])
         acc = by_repeat_arm[k]
-        acc["submitted"] += r["submitted"] or 0
+        if r["evaluation_status"] == "scored":
+            submitted = r["submitted"]
+            if (
+                not isinstance(submitted, int)
+                or isinstance(submitted, bool)
+                or submitted < 0
+            ):
+                raise SystemExit(
+                    f"{r['host']} repeat-{r['repeat']} arm-{r['arm']}: "
+                    f"invalid or missing submitted_instances ({submitted!r}) "
+                    "-- fix the inputs, do not pool"
+                )
+            if len(r["resolved"]) > submitted:
+                raise SystemExit(
+                    f"{r['host']} repeat-{r['repeat']} arm-{r['arm']}: "
+                    f"resolved {len(r['resolved'])} > submitted {submitted} "
+                    "-- fix the inputs, do not pool"
+                )
+            acc["submitted"] += submitted
+        else:
+            acc["submitted"] += r["submitted"] or 0
         if r["selected"] is None:
             raise SystemExit(
                 "legacy evaluation has no selected-task denominator; only its submitted counts may be inspected"

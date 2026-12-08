@@ -26,12 +26,13 @@ itself records no session. Known ids come from `--instance-list`.
 from __future__ import annotations
 
 import argparse
-import datetime
+import contextlib
 import hashlib
 import json
 import re
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 INSTANCE = re.compile(
@@ -84,6 +85,58 @@ class Attribution:
         return self.by_call.get(call_id or "", "unknown")
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_FRAC_SECONDS_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?"
+    r"([+-]\d{2}:\d{2}(?::\d{2})?|[+-]\d{4}|[+-]\d{2})?",
+    re.ASCII,
+)
+
+
+def _utc_ns(dt: datetime) -> int:
+    """Convert a datetime (naive treated as UTC) to exact integer UTC nanoseconds."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        dt = dt.astimezone(UTC)
+    delta = dt - _EPOCH_UTC
+    return (
+        (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+        + delta.microseconds * 1_000
+    )
+
+
+def _parse_iso_ns(stamp: object) -> int | None:
+    """Parse an ISO-8601 timestamp into exact integer UTC nanoseconds."""
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    normalized = stamp
+    if normalized.endswith(("Z", "z")):
+        if not any(sep in normalized for sep in ("T", "t", " ")):
+            return None
+        normalized = normalized[:-1] + "+00:00"
+    extra_ns = 0
+    match = _FRAC_SECONDS_RE.fullmatch(normalized)
+    if match:
+        head, frac, tz = match.groups()
+        if tz:
+            if len(tz) == 5 and ":" not in tz:
+                tz = f"{tz[:3]}:{tz[3:]}"
+            elif len(tz) == 3:
+                tz = f"{tz}:00"
+        if frac is not None:
+            frac_ns = int(frac[:9].ljust(9, "0"))
+            micros, extra_ns = divmod(frac_ns, 1_000)
+            normalized = f"{head}.{micros:06d}{tz or ''}"
+        else:
+            normalized = f"{head}{tz or ''}"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return _utc_ns(dt) + extra_ns
+
+
 def _readonly_uri(path: Path) -> str:
     # Encode URI-significant characters such as '#' and '%' so SQLite treats them
     # as literal filename bytes instead of fragments or percent-escapes.
@@ -97,16 +150,19 @@ def strings_in(path: Path):
     if path.suffix == ".sqlite":
         # Through SQLite rather than the raw file, so rows still in the WAL count.
         try:
-            connection = sqlite3.connect(_readonly_uri(path), uri=True)
-            tables = [
-                name
-                for (name,) in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                )
-            ]
-            for table in tables:
-                for row in connection.execute(f'SELECT * FROM "{table}"'):  # noqa: S608 - names from sqlite_master
-                    yield from (value for value in row if isinstance(value, str))
+            with contextlib.closing(
+                sqlite3.connect(_readonly_uri(path), uri=True)
+            ) as connection:
+                tables = [
+                    name
+                    for (name,) in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                ]
+                for table in tables:
+                    quoted = table.replace('"', '""')
+                    for row in connection.execute(f'SELECT * FROM "{quoted}"'):
+                        yield from (value for value in row if isinstance(value, str))
         except sqlite3.Error:
             return
     elif path.suffix in (".jsonl", ".json"):
@@ -118,70 +174,96 @@ def recovery_events(
 ) -> list[dict] | None:
     if session is None:
         return None
-    since = datetime.datetime.fromtimestamp(
-        since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
+    try:
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(retrieve_events)"
+            ).fetchall()
+        }
+    except sqlite3.Error:
+        return None
+    if not columns:
+        return None
+    has_timestamp_ns = "timestamp_ns" in columns
+    select_cols = (
+        "hash, outcome, tool_use_id, timestamp, timestamp_ns"
+        if has_timestamp_ns
+        else "hash, outcome, tool_use_id, timestamp"
+    )
     try:
         records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
+            f"SELECT {select_cols} FROM retrieve_events "
+            "WHERE session_id = ? ORDER BY rowid",
+            (session,),
         ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
+    events = []
+    for record in records:
+        if has_timestamp_ns:
+            key, outcome, call_id, timestamp, timestamp_ns = record
+        else:
+            key, outcome, call_id, timestamp = record
+            timestamp_ns = None
+        if isinstance(timestamp_ns, int) and not isinstance(timestamp_ns, bool):
+            event_ns: int | None = timestamp_ns
+        else:
+            event_ns = _parse_iso_ns(timestamp)
+        if event_ns is None or event_ns < since_ns:
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 
 def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
 ) -> list[dict]:
-    connection = sqlite3.connect(_readonly_uri(db), uri=True)
-    rows = connection.execute(
-        "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
-        "applied_operations, before_tokens, after_tokens FROM stats "
-        "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
-        "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
-        (since_ns,),
-    ).fetchall()
-    out = []
-    for (
-        rid,
-        session,
-        tool_use,
-        before,
-        after,
-        content_type,
-        recoverability,
-        operations,
-        bt,
-        at,
-    ) in rows:
-        instance = attribution.instance_of(session)
-        if instance == "unknown":
-            instance = attribution.instance_of_call(tool_use)
-        events = recovery_events(connection, since_ns, session)
-        out.append(
-            {
-                "instance": instance,
-                "arm": arm,
-                "call_id": tool_use or f"stats-{rid}",
-                "tool_name": None,
-                "original": before,
-                "compressed": after,
-                "content_type": content_type,
-                "recoverability": recoverability,
-                "operations": operations,
-                "estimated_tokens_before": bt,
-                "estimated_tokens_after": at,
-                "retrieval": None,
-                "recovery_observation": "unobservable"
-                if events is None
-                else "events_only",
-                "recovery_events": events,
-            }
-        )
+    with contextlib.closing(sqlite3.connect(_readonly_uri(db), uri=True)) as connection:
+        rows = connection.execute(
+            "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
+            "applied_operations, before_tokens, after_tokens FROM stats "
+            "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
+            "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
+            (since_ns,),
+        ).fetchall()
+        out = []
+        for (
+            rid,
+            session,
+            tool_use,
+            before,
+            after,
+            content_type,
+            recoverability,
+            operations,
+            bt,
+            at,
+        ) in rows:
+            instance = attribution.instance_of(session)
+            if instance == "unknown":
+                instance = attribution.instance_of_call(tool_use)
+            events = recovery_events(connection, since_ns, session)
+            out.append(
+                {
+                    "instance": instance,
+                    "arm": arm,
+                    "call_id": tool_use or f"stats-{rid}",
+                    "tool_name": None,
+                    "original": before,
+                    "compressed": after,
+                    "content_type": content_type,
+                    "recoverability": recoverability,
+                    "operations": operations,
+                    "estimated_tokens_before": bt,
+                    "estimated_tokens_after": at,
+                    "retrieval": None,
+                    "recovery_observation": "unobservable"
+                    if events is None
+                    else "events_only",
+                    "recovery_events": events,
+                }
+            )
     return out
 
 
@@ -212,8 +294,13 @@ def pair_tool_results(before: list, after: list) -> list[tuple[str | None, str, 
 
 
 def from_proxy_log(
-    path: Path, since: datetime.datetime, arm: str, attribution: Attribution
+    path: Path, since: datetime | int, arm: str, attribution: Attribution
 ) -> list[dict]:
+    since_ns = (
+        since
+        if isinstance(since, int) and not isinstance(since, bool)
+        else _utc_ns(since)
+    )
     out = []
     for line in path.read_text(errors="replace").splitlines():
         try:
@@ -222,16 +309,8 @@ def from_proxy_log(
             continue
         if not isinstance(entry, dict):
             continue
-        stamp = entry.get("timestamp")
-        if not isinstance(stamp, str):
-            continue
-        try:
-            when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
-        if when < since:
+        when_ns = _parse_iso_ns(entry.get("timestamp"))
+        if when_ns is None or when_ns < since_ns:
             continue
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
@@ -300,9 +379,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_rows < 1 or args.min_chars < 0:
         parser.error("max-rows must be positive and min-chars must be non-negative")
-    since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
-    if since.tzinfo is None:
-        since = since.replace(tzinfo=datetime.timezone.utc)
+    since_ns = _parse_iso_ns(args.since)
+    if since_ns is None:
+        parser.error(f"invalid --since timestamp: {args.since!r}")
     known = []
     if args.instance_list and args.instance_list.exists():
         known = [
@@ -315,15 +394,13 @@ def main() -> int:
         if not args.stats_db.exists():
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
             return 1
-        # Integer nanoseconds: a float product would round away the boundary.
-        since_ns = int(since.timestamp()) * 1_000_000_000 + since.microsecond * 1000
         rows = from_stats(args.stats_db, since_ns, args.arm, attribution)
         origin = "tokenless stats store (compress-response/compress-toon before_text/after_text)"
     else:
         if not args.proxy_log.exists():
             print(f"[capture] arm {args.arm}: no proxy log at {args.proxy_log}")
             return 1
-        rows = from_proxy_log(args.proxy_log, since, args.arm, attribution)
+        rows = from_proxy_log(args.proxy_log, since_ns, args.arm, attribution)
         origin = "headroom proxy --log-messages (request_messages/compressed_messages)"
     kept = thin(rows, args.max_rows, args.min_chars)
     args.output.parent.mkdir(parents=True, exist_ok=True)

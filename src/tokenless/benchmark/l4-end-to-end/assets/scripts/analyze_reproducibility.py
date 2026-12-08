@@ -50,37 +50,63 @@ def read_cell(runs, hdir, repeat, arm):
     if not os.path.exists(summary_path):
         return None
     completed, active = False, False
-    with open(summary_path, encoding="utf-8") as summary:
-        for line in summary:
-            start = re.search(r"sweep repeat=\d+ arms=([^ ]+)", line)
-            if start:
-                active = arm in start.group(1).split(",")
-                if active:
-                    completed = False
-            elif active and "all arms produced evidence-backed results" in line:
-                completed = True
-            elif active and (
-                bad := re.search(r"arms whose evidence did not hold:([^\n]*)", line)
-            ):
-                completed = arm not in bad.group(1).split()
+    try:
+        with open(summary_path, encoding="utf-8", errors="ignore") as summary:
+            for line in summary:
+                start = re.search(r"sweep repeat=\d+ arms=(\S+)", line)
+                if start:
+                    active = arm in start.group(1).split(",")
+                    if active:
+                        completed = False
+                elif active and "all arms produced evidence-backed results" in line:
+                    completed = True
+                elif active and (
+                    bad := re.search(r"arms whose evidence did not hold:([^\n]*)", line)
+                ):
+                    completed = arm not in bad.group(1).split()
+    except OSError:
+        return None
     if not completed:
         return None
     base = f"{runs}/{hdir}/out/repeat-{repeat}/arm-{arm}"
     rep_path = f"{base}/report.json"
     if not os.path.exists(rep_path):
         return None
-    inst = json.load(open(rep_path)).get("instances", {})
+    try:
+        with open(rep_path, encoding="utf-8") as report_file:
+            rep = json.load(report_file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(rep, dict):
+        return None
+    inst = rep.get("instances", {})
+    if not isinstance(inst, dict):
+        return None
     out = {}
-    for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
-        res = json.load(open(f))
-        iid = res["instance_id"]
+    for f in sorted(glob.glob(f"{glob.escape(base)}/run/results/*.json")):
+        try:
+            with open(f, encoding="utf-8") as result_file:
+                res = json.load(result_file)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(res, dict):
+            return None
+        iid = res.get("instance_id")
+        if not isinstance(iid, str) or not iid:
+            return None
         tok = inst.get(iid)
+        if tok is not None and not isinstance(tok, dict):
+            return None
         if not tok or tok.get("aggregate_agrees") is False:
             continue
         out[iid] = {
             "prompt_tokens": tok.get("prompt_tokens"),
             "requests": tok.get("requests"),
-            "ok": bool(res.get("success")) and bool(res.get("patch_produced")),
+            "ok": (
+                bool(res.get("success"))
+                and bool(res.get("patch_produced"))
+                and str(res.get("openclaw_returncode")) in ("0", "None")
+            ),
             "duration": res.get("duration_seconds"),
         }
     return out

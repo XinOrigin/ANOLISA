@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import argparse
 import glob
+import itertools
 import json
 import os
 import random
 import re
 import statistics as st
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -43,6 +44,24 @@ BOOTSTRAP_SEED = 42
 # once from --repeat rather than threaded through every function, because a single
 # reader left on the default would produce a plausible mixed-repeat number.
 REPEAT = 1
+
+
+def _parse_utc(value: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    normalized = value
+    if normalized.endswith(("Z", "z")):
+        if not any(sep in normalized for sep in ("T", "t", " ")):
+            return None
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def glob_under(directory: str, pattern: str) -> list[str]:
@@ -144,7 +163,7 @@ def guard_clean(runs, hosts_map, repeat):
     A flagged arm is voided when its final attempt failed activation or report
     generation (see :data:`ACTIVATION_FAILURE_MARKERS`).
     """
-    start_re = re.compile(r"sweep repeat=\d+ arms=([^ ]+)")
+    start_re = re.compile(r"sweep repeat=\d+ arms=(\S+)")
     bad_re = re.compile(r"arms whose evidence did not hold:([^\n]*)")
     out = {}
     for host, hdir in hosts_map.items():
@@ -293,19 +312,22 @@ def proxy(runs, hosts_map):
             if not os.path.exists(jf):
                 continue
             ho = hp = 0
-            for line in open(jf):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                n += 1
-                ho += r.get("input_tokens_original") or 0
-                hp += r.get("input_tokens_optimized") or 0
-                if (r.get("tokens_saved") or 0) > 0:
-                    active += 1
+            with open(jf, encoding="utf-8", errors="replace") as proxy_log:
+                for line in proxy_log:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(r, dict):
+                        continue
+                    n += 1
+                    ho += r.get("input_tokens_original") or 0
+                    hp += r.get("input_tokens_optimized") or 0
+                    if (r.get("tokens_saved") or 0) > 0:
+                        active += 1
             orig += ho
             opt += hp
             per_host[host] = round((ho - hp) / ho * 100, 2) if ho else None
@@ -549,18 +571,26 @@ def prompt_guidance(runs, hosts_map):
 def run_integrity(runs, hosts_map):
     """Per-arm timing, because the arms were not one contiguous sweep on
     every host: some arms survive from an earlier attempt that was re-run."""
-
-    def ts(s):
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-
     out, durations = {}, []
     for host, hdir in hosts_map.items():
         rows = {}
+        times = {}
         for arm in ARMS:
             mf = f"{runs}/{hdir}/out/repeat-{REPEAT}/arm-{arm}/run/run_metadata.json"
             if not os.path.exists(mf):
                 continue
-            d = json.load(open(mf))
+            try:
+                with open(mf, encoding="utf-8") as metadata_file:
+                    d = json.load(metadata_file)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(d, dict):
+                continue
+            started = _parse_utc(d.get("started_at"))
+            ended = _parse_utc(d.get("ended_at"))
+            if started is None or ended is None:
+                continue
+            times[arm] = (started, ended)
             rows[arm] = {
                 "started_at": d["started_at"],
                 "ended_at": d["ended_at"],
@@ -568,17 +598,15 @@ def run_integrity(runs, hosts_map):
                 "succeeded": d.get("succeeded"),
                 "failed": d.get("failed"),
                 "workers": d.get("workers"),
-                "duration_minutes": round(
-                    (ts(d["ended_at"]) - ts(d["started_at"])) / 60, 1
-                ),
+                "duration_minutes": round((ended - started).total_seconds() / 60, 1),
             }
             durations.append(rows[arm]["duration_minutes"])
-        seq = sorted(rows.items(), key=lambda kv: ts(kv[1]["started_at"]))
+        seq = sorted(rows.items(), key=lambda kv: times[kv[0]][0])
         # Check for overlap before rounding so that a negative fraction of a
         # second cannot be mistaken for a gap of zero.
         raw_gaps = [
-            ts(b["started_at"]) - ts(a["ended_at"])
-            for (_, a), (_, b) in zip(seq, seq[1:])
+            (times[b_arm][0] - times[a_arm][1]).total_seconds()
+            for (a_arm, _), (b_arm, _) in itertools.pairwise(seq)
         ]
         gaps = [round(gap) for gap in raw_gaps]
         max_gap = max(gaps) if gaps else None
@@ -643,11 +671,24 @@ def gates(runs, hosts_map, aliases):
             mf = f"{runs}/{hdir}/out/repeat-{REPEAT}/model-created.{when}.json"
             if not os.path.exists(mf):
                 continue
-            entries = json.load(open(mf)).get("data", [])
-            matched = [
-                entry for entry in entries if entry.get("id") in set(host_aliases)
-            ]
-            h[f"model_created_{when}"] = matched[0].get("created") if matched else None
+            created = None
+            if len(host_aliases) == 1:
+                try:
+                    with open(mf, encoding="utf-8") as model_file:
+                        payload = json.load(model_file)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    payload = None
+                entries = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(entries, list):
+                    target_alias = host_aliases[0]
+                    matched = [
+                        entry
+                        for entry in entries
+                        if isinstance(entry, dict) and entry.get("id") == target_alias
+                    ]
+                    if matched:
+                        created = matched[0].get("created")
+            h[f"model_created_{when}"] = created
         # The rolling alias can be repointed mid-run, which would make earlier
         # and later instances incomparable with no other visible symptom. When
         # either reading is missing the guard cannot speak: report null, not the
@@ -999,18 +1040,26 @@ def report_date(runs, hosts_map):
     Falls back to the analysis time when no metadata is present, so the field is
     never a stale constant.
     """
-    latest = None
+    latest: datetime | None = None
     for hdir in hosts_map.values():
         for mf in glob_under(
             f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*/run/run_metadata.json"
         ):
             try:
-                ended = json.load(open(mf)).get("ended_at")
-            except Exception:  # noqa: BLE001
+                with open(mf, encoding="utf-8") as metadata_file:
+                    doc = json.load(metadata_file)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if ended and (latest is None or ended > latest):
+            if not isinstance(doc, dict):
+                continue
+            ended = _parse_utc(doc.get("ended_at"))
+            if ended is not None and (latest is None or ended > latest):
                 latest = ended
-    return latest[:10] if latest else datetime.now(timezone.utc).date().isoformat()
+    return (
+        latest.date().isoformat()
+        if latest is not None
+        else datetime.now(UTC).date().isoformat()
+    )
 
 
 def instance_count(runs, hosts_map):

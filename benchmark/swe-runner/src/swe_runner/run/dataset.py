@@ -71,7 +71,7 @@ def filter_instances(instances: list[SWEInstance], config: DatasetConfig) -> lis
         config.slice_range,
     )
 
-    if config.instance_ids:
+    if config.instance_ids is not None:
         id_set = set(config.instance_ids)
         result = [i for i in result if i.instance_id in id_set]
         logger.info("FILTER_INSTANCE_IDS instance=global remaining=%s requested=%s", len(result), len(id_set))

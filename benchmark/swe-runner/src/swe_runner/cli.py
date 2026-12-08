@@ -19,6 +19,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from swe_runner.agents import AgentEnvironmentError, list_available_agent_names
 from swe_runner.cli_commands import (
@@ -149,13 +150,13 @@ def run(
             verbose=verbose,
         )
     except (CommandUsageError, DuplicateInstanceError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
-        console.print(f"[red]Environment check failed:[/red] {e}")
+        console.print(f"[red]Environment check failed:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
     except KeyError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
 
     if report.total == 0:
@@ -209,7 +210,7 @@ def evaluate(
             verbose=verbose,
         )
     except CommandUsageError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
 
 
@@ -250,7 +251,7 @@ def analyze_traces(
             dry_run=dry_run,
         )
     except ExtractionError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
@@ -281,7 +282,7 @@ def token_report(
     try:
         report = build_usage_report(arm=arm, profiles_root=profiles_dir)
     except SqliteUsageError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(code=1) from None
 
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -21,6 +21,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
@@ -55,6 +57,22 @@ class TraceAnalysisCommandResult:
 def command_output_dir(output_root: Path, command_name: str) -> Path:
     """Return the per-command output directory under an output root."""
     return output_root / command_name
+
+
+def _parse_instance_ids(raw: str) -> list[str]:
+    instance_ids = list(dict.fromkeys(value for item in raw.split(",") if (value := item.strip())))
+    if not instance_ids:
+        raise CommandUsageError("--instance-id contains no instance IDs")
+    return instance_ids
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    details: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err["loc"])
+        msg = err["msg"].removeprefix("Value error, ")
+        details.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(details) if details else str(exc)
 
 
 def _read_instance_list(path: Path) -> list[str]:
@@ -160,36 +178,42 @@ def build_run_settings(
 
     if instances_file is not None and instance_id is not None:
         raise CommandUsageError("--instances-file and --instance-id are mutually exclusive")
-    if instances_file is None:
-        instance_ids = [item.strip() for item in instance_id.split(",")] if instance_id else None
-    else:
+    instance_ids: list[str] | None
+    if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
-    return Settings(
-        agent=AgentConfig(
-            name=agent,
-            timeout=timeout,
-            step_limit=step_limit,
-            workers=workers,
-            docker_pull_registry=docker_pull_registry,
-            use_skill=use_skill,
-            skills_dir=skills_dir,
-            tokenless=tokenless,
-            headroom=headroom,
-            per_case_prompt=per_case_prompt,
-            prompts_dir=prompts_dir,
-            base_config=base_config,
-            temperature=temperature,
-            seed=seed,
-        ),
-        dataset=DatasetConfig(
-            subset=subset,
-            split=split,
-            filter_regex=filter_regex,
-            slice_range=slice_range,
-            instance_ids=instance_ids,
-        ),
-        output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
-    )
+    elif instance_id is not None:
+        instance_ids = _parse_instance_ids(instance_id)
+    else:
+        instance_ids = None
+    try:
+        return Settings(
+            agent=AgentConfig(
+                name=agent,
+                timeout=timeout,
+                step_limit=step_limit,
+                workers=workers,
+                docker_pull_registry=docker_pull_registry,
+                use_skill=use_skill,
+                skills_dir=skills_dir,
+                tokenless=tokenless,
+                headroom=headroom,
+                per_case_prompt=per_case_prompt,
+                prompts_dir=prompts_dir,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+            dataset=DatasetConfig(
+                subset=subset,
+                split=split,
+                filter_regex=filter_regex,
+                slice_range=slice_range,
+                instance_ids=instance_ids,
+            ),
+            output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_validation_error(exc)) from exc
 
 
 def evaluate_patches_command(

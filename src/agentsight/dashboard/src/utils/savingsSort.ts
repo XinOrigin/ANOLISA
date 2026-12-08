@@ -27,7 +27,12 @@ export function sortSavingsSessions(sessions: readonly SessionSavings[], sort: S
       const bValue = sort.key === 'compounded_savings_rate'
         ? compoundedSavingsRate(b.compounded_saved, b.baseline_tokens)
         : b[sort.key];
-      return direction * (aValue - bValue);
+      const aFinite = Number.isFinite(aValue);
+      const bFinite = Number.isFinite(bValue);
+      if (aFinite !== bFinite) return aFinite ? -1 : 1;
+      if (!aFinite) return 0;
+      if (aValue === bValue) return 0;
+      return aValue < bValue ? -direction : direction;
     });
   }
   return result;

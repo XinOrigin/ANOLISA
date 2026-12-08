@@ -22,6 +22,11 @@ function fmtTokens(n: number, locale: string): string {
   return n.toLocaleString(locale);
 }
 
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(value, 100);
+}
+
 /** Info tooltip: stays visible while the pointer is over the tooltip */
 const InfoTooltip: React.FC<{ text: string }> = ({ text }) => {
   const [show, setShow] = useState(false);
@@ -235,12 +240,19 @@ const SavingsBreakdownPanel: React.FC<{ sessions: SessionSavings[] }> = ({ sessi
     }))
   );
   const topItems = [...allItems]
-    .sort((a, b) => b.compounded_saved - a.compounded_saved)
+    .sort((a, b) => {
+      const aFinite = Number.isFinite(a.compounded_saved);
+      const bFinite = Number.isFinite(b.compounded_saved);
+      if (aFinite !== bFinite) return aFinite ? -1 : 1;
+      if (!aFinite) return 0;
+      if (a.compounded_saved === b.compounded_saved) return 0;
+      return b.compounded_saved < a.compounded_saved ? -1 : 1;
+    })
     .slice(0, 5);
 
   if (topItems.length === 0) return null;
 
-  const maxSaved = topItems[0]?.compounded_saved || 1;
+  const maxSaved = topItems[0]?.compounded_saved ?? 0;
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
@@ -250,7 +262,9 @@ const SavingsBreakdownPanel: React.FC<{ sessions: SessionSavings[] }> = ({ sessi
       <div className="space-y-2">
         {topItems.map((item, idx) => {
           const cat = getCategoryPresentation(item.category, t);
-          const pct = (item.compounded_saved / maxSaved) * 100;
+          const pct = Number.isFinite(maxSaved) && maxSaved > 0 && Number.isFinite(item.compounded_saved)
+            ? clampPercent(item.compounded_saved >= maxSaved ? 100 : (item.compounded_saved / maxSaved) * 100)
+            : 0;
           return (
             <div key={item.id || idx} className="flex items-center gap-3">
               <span className="text-xs text-gray-400 w-4 text-right">#{idx + 1}</span>
@@ -357,6 +371,7 @@ const SessionRow: React.FC<{
   const locale = useLocaleTag();
   const [expanded, setExpanded] = useState(initialExpanded);
   const savingsRate = compoundedSavingsRate(session.compounded_saved, session.baseline_tokens);
+  const boundedSavingsRate = clampPercent(savingsRate);
 
   return (
     <>
@@ -411,11 +426,11 @@ const SessionRow: React.FC<{
             <div className="flex-1 h-2 bg-gray-200 rounded-full overflow-hidden max-w-[80px]">
               <div
                 className="h-full bg-green-500 rounded-full"
-                style={{ width: `${Math.min(savingsRate, 100)}%` }}
+                style={{ width: `${boundedSavingsRate}%` }}
               />
             </div>
             <span className="text-xs font-semibold text-green-600">
-              {savingsRate.toFixed(1)}%
+              {boundedSavingsRate.toFixed(1)}%
             </span>
           </div>
         </td>
@@ -682,6 +697,7 @@ export const TokenSavingsPage: React.FC = () => {
   }, [selectedAgent, agentNames]);
 
   const savingsRate = compoundedSavingsRate(totalCompoundedSaved, baselineTokens);
+  const boundedSavingsRate = clampPercent(savingsRate);
 
   return (
     <main className="max-w-screen-xl mx-auto px-6 py-6 space-y-6">
@@ -899,29 +915,29 @@ export const TokenSavingsPage: React.FC = () => {
                   cy="40"
                   r="34"
                   fill="none"
-                  stroke={savingsRate >= 30 ? '#10b981' : savingsRate >= 15 ? '#3b82f6' : '#f59e0b'}
+                  stroke={boundedSavingsRate >= 30 ? '#10b981' : boundedSavingsRate >= 15 ? '#3b82f6' : '#f59e0b'}
                   strokeWidth="6"
-                  strokeDasharray={`${(Math.min(savingsRate, 100) / 100) * 213.6} 213.6`}
+                  strokeDasharray={`${(boundedSavingsRate / 100) * 213.6} 213.6`}
                   strokeLinecap="round"
                 />
               </svg>
               <div className="absolute inset-0 flex items-center justify-center">
                 <span className="text-lg font-bold text-gray-900">
-                  {savingsRate.toFixed(1)}%
+                  {boundedSavingsRate.toFixed(1)}%
                 </span>
               </div>
             </div>
             <div>
               <span
                 className={`px-2 py-0.5 rounded text-xs font-medium ${
-                  savingsRate >= 30
+                  boundedSavingsRate >= 30
                     ? 'bg-green-100 text-green-700'
-                    : savingsRate >= 15
+                    : boundedSavingsRate >= 15
                     ? 'bg-blue-100 text-blue-700'
                     : 'bg-orange-100 text-orange-700'
                 }`}
               >
-                {savingsRate >= 30 ? t('ts.excellent') : savingsRate >= 15 ? t('ts.good') : t('ts.needsWork')}
+                {boundedSavingsRate >= 30 ? t('ts.excellent') : boundedSavingsRate >= 15 ? t('ts.good') : t('ts.needsWork')}
               </span>
               <p className="text-xs text-gray-400 mt-1">
                 {t('ts.savingsRateFormula')}
@@ -932,9 +948,11 @@ export const TokenSavingsPage: React.FC = () => {
       </div>
 
       {/* ── Baseline comparison bar ── */}
-      {baselineTokens > 0 && totalCompoundedSaved > 0 && (() => {
-        const usedPct = (totalTokens / baselineTokens) * 100;
-        const savedPct = (totalCompoundedSaved / baselineTokens) * 100;
+      {Number.isFinite(baselineTokens) && baselineTokens > 0 && Number.isFinite(totalCompoundedSaved) && totalCompoundedSaved > 0 && (() => {
+        const usedPct = Number.isFinite(totalTokens) && totalTokens > 0
+          ? clampPercent(totalTokens >= baselineTokens ? 100 : (totalTokens / baselineTokens) * 100)
+          : 0;
+        const savedPct = boundedSavingsRate;
         return (
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-5 py-4">
             <div className="flex items-baseline gap-2 mb-3">

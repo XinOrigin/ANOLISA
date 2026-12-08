@@ -21,6 +21,7 @@ logger = logging.getLogger("agent-sec-core")
 _CAPABILITY_ENABLED_ENV = {
     "code-scan": "CODE_SCANNER_HOOK_ENABLED",
     "pii-scan-user-input": "PII_CHECKER_HOOK_ENABLED",
+    "prompt-scan-user-input": "PROMPT_SCANNER_HOOK_ENABLED",
     "skill-ledger": "SKILL_LEDGER_HOOK_ENABLED",
 }
 
@@ -67,15 +68,23 @@ def safe_hook_wrapper(callback, capability_id: str):
 
 
 def register_capabilities(
-    ctx, capabilities: list[AgentSecCoreCapability], config: dict
+    ctx: Any,
+    capabilities: list[AgentSecCoreCapability],
+    config: dict[str, Any],
 ) -> None:
     """Register all enabled capabilities with the Hermes plugin context."""
-    if "capabilities" not in config:
+    if not isinstance(config, dict):
         logger.error(
-            f"[agent-sec-core] config missing [capabilities] section, no capabilities registered"
+            "[agent-sec-core] config must be a mapping, no capabilities registered"
         )
         return
-    caps_config = config["capabilities"]
+    caps_config = config.get("capabilities")
+    if not isinstance(caps_config, dict):
+        logger.error(
+            "[agent-sec-core] config missing or invalid [capabilities] section, "
+            "no capabilities registered"
+        )
+        return
 
     for cap in capabilities:
         if cap.id not in caps_config:
@@ -84,6 +93,12 @@ def register_capabilities(
             )
             continue
         cap_config = caps_config[cap.id]
+        if not isinstance(cap_config, dict):
+            logger.error(
+                f"[agent-sec-core] {cap.id} config section [capabilities.{cap.id}] "
+                "must be a mapping, skipping"
+            )
+            continue
         if "enabled" not in cap_config:
             logger.error(
                 f"[agent-sec-core] {cap.id} config missing required key 'enabled', skipping"

@@ -90,13 +90,17 @@ class PiiScanCapability(AgentSecCoreCapability):
 
     def _on_post_llm_call(
         self,
+        messages: Any = None,
+        response: Any = None,
+        *,
         assistant_response: Any = None,
         **kwargs: Any,
     ) -> None:
         """Audit the finalized model output without changing its delivery."""
         if not self._hook_enabled:
             return None
-        text = self._value_to_text(assistant_response)
+        output = assistant_response if assistant_response is not None else response
+        text = self._value_to_text(output)
         if not text.strip():
             return None
         self._scan_and_handle(

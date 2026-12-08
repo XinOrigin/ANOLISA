@@ -35,17 +35,24 @@ class PromptScanCapability(AgentSecCoreCapability):
     def __init__(self) -> None:
         super().__init__()
         self._hook_enabled: bool = True
+        self._scan_mode: str = "standard"
+        self._refresh_scan_mode(log=False)
+
+    def _refresh_scan_mode(self, *, log: bool = True) -> None:
+        """Read and normalize PROMPT_SCANNER_SCAN_MODE from the environment."""
         raw_scan_mode = os.environ.get("PROMPT_SCANNER_SCAN_MODE")
         self._scan_mode = _normalize_scan_mode(raw_scan_mode)
-        logger.info(
-            "Prompt scanner scan mode: raw=%r, effective=%r",
-            raw_scan_mode,
-            self._scan_mode,
-        )
+        if log:
+            logger.info(
+                "Prompt scanner scan mode: raw=%r, effective=%r",
+                raw_scan_mode,
+                self._scan_mode,
+            )
 
     def _on_register(self, config: dict[str, Any]) -> None:
         """Read prompt-scan specific config."""
         self._hook_enabled = env_flag_enabled("PROMPT_SCANNER_HOOK_ENABLED", True)
+        self._refresh_scan_mode(log=True)
         if "warning_ttl_seconds" in config:
             logger.warning(
                 "[agent-sec-core] prompt-scan warning_ttl_seconds is ignored; "

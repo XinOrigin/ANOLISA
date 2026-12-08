@@ -205,7 +205,7 @@ def run_single(args):
 
     wall_start = time.time()
 
-    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
+    skip_cleanup_dirs = (cfg.get("runner") or {}).get("skip_cleanup_agent_dirs", False)
 
     gateway_port = check_gateway(OPENCLAW_CONFIG)
     if not gateway_port:
@@ -219,6 +219,7 @@ def run_single(args):
     # one is only for single-task mode.
     import atexit
     _cleanup_done = {"done": False}
+    _preserve_session = {"path": None}
 
     def _emergency_cleanup():
         if _cleanup_done["done"]:
@@ -230,41 +231,58 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_mock_services failed: {e}")
         try:
-            cleanup_config(skip_dirs=False)
+            cleanup_config(
+                skip_dirs=skip_cleanup_dirs,
+                preserve_session_file=_preserve_session["path"],
+            )
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
 
     atexit.register(_emergency_cleanup)
 
-    log(f"\n[Phase 1] Executing openclaw agent via sandbox...")
-    exec_result = execute_task_sandbox(
-        task_yaml, task_dir, trace_dir,
-        model_config=model_config,
-        sandbox_image=sandbox_image,
-        timeout=timeout,
-        gateway_port=gateway_port,
-        ua_config=ua_config,
-    )
-    if exec_result.get("error"):
-        log(f"[ERROR] {exec_result['error']}")
-        cleanup_config(skip_dirs=skip_cleanup_dirs)
-        sys.exit(1)
+    try:
+        log("\n[Phase 1] Executing openclaw agent via sandbox...")
+        exec_result = execute_task_sandbox(
+            task_yaml, task_dir, trace_dir,
+            model_config=model_config,
+            sandbox_image=sandbox_image,
+            timeout=timeout,
+            gateway_port=gateway_port,
+            ua_config=ua_config,
+        )
+        if exec_result.get("error"):
+            log(f"[ERROR] {exec_result['error']}")
+            sys.exit(1)
 
-    log(f"\n[Phase 2+3] Converting and grading...")
-    result = convert_and_grade_sandbox(
-        task_id, exec_result["session_file"], task_yaml, trace_dir, judge_config,
-        env_snapshot_path=exec_result.get("env_snapshot_path"),
-        session_id=exec_result.get("session_id", ""),
-        audit_data_path=exec_result.get("audit_data_path") or None,
-    )
-    cleanup_config(
-        skip_dirs=skip_cleanup_dirs,
-        preserve_session_file=(
-            result["session_origin_file"] if result.get("session_archive_file") == "" else None
-        ),
-    )
-    atexit.unregister(_emergency_cleanup)
+        _preserve_session["path"] = exec_result.get("session_file")
+
+        log("\n[Phase 2+3] Converting and grading...")
+        result = convert_and_grade_sandbox(
+            task_id, exec_result["session_file"], task_yaml, trace_dir, judge_config,
+            env_snapshot_path=exec_result.get("env_snapshot_path"),
+            session_id=exec_result.get("session_id", ""),
+            audit_data_path=exec_result.get("audit_data_path") or None,
+        )
+        unarchived = (
+            result.get("session_archive_file") == ""
+            or (result.get("error") and not result.get("session_archive_file"))
+        )
+        preserve_path = (
+            (result.get("session_origin_file") or exec_result.get("session_file"))
+            if unarchived
+            else None
+        )
+        _cleanup_done["done"] = True
+        atexit.unregister(_emergency_cleanup)
+        cleanup_config(
+            skip_dirs=skip_cleanup_dirs,
+            preserve_session_file=preserve_path,
+        )
+    except BaseException:
+        _emergency_cleanup()
+        atexit.unregister(_emergency_cleanup)
+        raise
 
     result["wall_time_s"] = round(time.time() - wall_start, 2)
 

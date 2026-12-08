@@ -109,14 +109,24 @@ def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> t
     try:
         with open(trace_file, encoding="utf-8") as f:
             for line in f:
-                event = json.loads(line)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
                 if event.get("type") == "trace_end":
                     for field in ("input_tokens", "output_tokens"):
                         count = event.get(field)
                         if type(count) is int and count >= 0:
                             scores[field] = count
                 elif use_grade and event.get("type") == "grading_result":
-                    s = event.get("scores", {})
+                    s = event.get("scores")
+                    if not isinstance(s, dict):
+                        s = {}
                     scores["completion"] = s.get("completion", 0.0)
                     scores["robustness"] = s.get("robustness", 0.0)
                     scores["communication"] = s.get("communication", 0.0)
@@ -193,6 +203,6 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
     scores, grading_result_seen = _read_grading_scores(
         trace_file, use_grade=not previous_result
     )
-    if rc != 0 and not grading_result_seen:
-        scores["error"] = f"grader_rc_{rc}"
+    if not grading_result_seen:
+        scores["error"] = f"grader_rc_{rc}" if rc != 0 else "grading_result_missing"
     return scores

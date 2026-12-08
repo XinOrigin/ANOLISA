@@ -138,6 +138,7 @@ def _run_first_turn_via_api(text: str,
 
     # Snapshot the highest updatedAt for *openai* entries of this agent
     max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
+    before_snapshot = _snapshot_session_files(Path(sessions_dir))
 
     body = {
         "model": model,
@@ -188,6 +189,7 @@ def _run_first_turn_via_api(text: str,
             log(f"  [RETRY] attempt {attempt}/{max_retries + 1} after {backoff}s backoff")
             time.sleep(backoff)
             max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
+            before_snapshot = _snapshot_session_files(Path(sessions_dir))
 
         if time.monotonic() > deadline:
             log(f"  [WARNING] Wall-clock timeout ({timeout}s) exceeded")
@@ -216,6 +218,14 @@ def _run_first_turn_via_api(text: str,
                         "Content-Type": "application/json",
                     },
                 ) as resp:
+                    if resp.is_success is False:
+                        try:
+                            resp.read()
+                        except httpx.HTTPError as read_exc:
+                            log(
+                                "HTTP error body read failed: "
+                                f"{type(read_exc).__name__}: {read_exc}"
+                            )
                     resp.raise_for_status()
                     resp.read()
             last_exc = None
@@ -277,9 +287,12 @@ def _run_first_turn_via_api(text: str,
 
     # Fallback: most recently modified .jsonl session file (exclude trajectory)
     sdir = Path(sessions_dir)
-    sessions = _session_jsonl_files(sdir)
+    sessions = [
+        p for p in _session_jsonl_files(sdir)
+        if _session_file_updated(p, before_snapshot)
+    ]
     if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
+        return str(max(sessions, key=lambda p: p.stat().st_mtime_ns))
     _set_agent_error("session_file_missing")
     return ""
 
@@ -447,6 +460,9 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     if agent_id:
         cmd.extend(["--agent", agent_id])
 
+    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    before_snapshot = _snapshot_session_files(Path(sessions_dir))
+
     timed_out = False
     with open(result_json, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
@@ -472,13 +488,14 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
-    elif rc is not None and rc != 0:
+    elif type(rc) is int and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
 
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(actual_session_id or session_id,
-                                      agent_id=agent_id)
+                                      agent_id=agent_id,
+                                      before_snapshot=before_snapshot)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
@@ -507,8 +524,41 @@ def _session_jsonl_files(sdir: Path) -> list[Path]:
             if not p.name.endswith(".trajectory.jsonl")]
 
 
-def _find_session_file(session_id: str, agent_id: str | None = None, *,
-                       allow_latest: bool = True) -> str:
+def _snapshot_session_files(sdir: Path) -> dict[Path, tuple[int, int, int]]:
+    """Capture ``(st_ino, st_mtime_ns, st_size)`` for existing session .jsonl files."""
+    snapshot: dict[Path, tuple[int, int, int]] = {}
+    for path in _session_jsonl_files(sdir):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        snapshot[path] = (st.st_ino, st.st_mtime_ns, st.st_size)
+    return snapshot
+
+
+def _session_file_updated(
+    path: Path, before: dict[Path, tuple[int, int, int]] | None
+) -> bool:
+    """Return True if *path* was created or modified since *before*."""
+    if before is None:
+        return True
+    prev = before.get(path)
+    if prev is None:
+        return True
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return (st.st_ino, st.st_mtime_ns, st.st_size) != prev
+
+
+def _find_session_file(
+    session_id: str,
+    agent_id: str | None = None,
+    *,
+    allow_latest: bool = True,
+    before_snapshot: dict[Path, tuple[int, int, int]] | None = None,
+) -> str:
     """Look up a transcript by ID, with an optional first-turn fallback."""
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     if session_id:
@@ -517,9 +567,12 @@ def _find_session_file(session_id: str, agent_id: str | None = None, *,
             return str(session_file)
     if not allow_latest:
         return ""
-    sessions = _session_jsonl_files(Path(sessions_dir))
+    sessions = [
+        p for p in _session_jsonl_files(Path(sessions_dir))
+        if _session_file_updated(p, before_snapshot)
+    ]
     if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
+        return str(max(sessions, key=lambda p: p.stat().st_mtime_ns))
     return ""
 
 
@@ -642,6 +695,7 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
         from openai import OpenAI
     except ImportError:
         log("[WARNING] openai package not available for UserAgent")
+        _set_agent_error("user_agent_openai_missing")
         return None
 
     client = OpenAI(
@@ -650,6 +704,7 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
     )
 
     max_retries = 10
+    last_exc: Exception | None = None
     for attempt in range(max_retries):
         try:
             resp = client.chat.completions.create(
@@ -662,17 +717,24 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
                 max_tokens=65536,
             )
             text = (resp.choices[0].message.content or "").strip()
+            _clear_agent_error()
             if "[DONE]" in text:
                 return None
             if text:
                 return text
             return None
         except Exception as exc:
-            delay = min(2 ** (attempt + 1), 16) + random.uniform(0, 1)
-            log(f"  [user-agent-retry] {type(exc).__name__}, "
-                f"attempt {attempt + 1}/{max_retries}, waiting {delay:.1f}s ...")
-            time.sleep(delay)
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                delay = min(2 ** (attempt + 1), 16) + random.uniform(0, 1)
+                log(f"  [user-agent-retry] {type(exc).__name__}, "
+                    f"attempt {attempt + 1}/{max_retries}, waiting {delay:.1f}s ...")
+                time.sleep(delay)
 
+    if last_exc is not None:
+        reason = f"user_agent_llm_failed: {type(last_exc).__name__}: {last_exc}"
+        log(f"  [ERROR] UserAgent LLM failed after {max_retries} attempts: {reason}")
+        _set_agent_error(reason)
     return None
 
 
@@ -726,8 +788,10 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
-    elif rc is not None and rc != 0:
+        return ""
+    if type(rc) is int and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
 
     actual_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,
@@ -810,9 +874,14 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         conversation = _build_conversation_for_user_agent(session_file)
         log(f"  [user-agent] Round {round_num}/{max_rounds}: calling UserAgent LLM...")
 
+        _clear_agent_error()
         ua_reply = _call_user_agent_llm(ua_config, persona, conversation)
 
         if ua_reply is None:
+            if last_agent_error():
+                log(f"  [user-agent] UserAgent LLM failed at round {round_num}: "
+                    f"{last_agent_error()}")
+                return ""
             log(f"  [user-agent] User satisfied ([DONE]) at round {round_num}")
             break
 

@@ -151,8 +151,19 @@ class MockServiceManager:
     # ---- Service lifecycle ----
 
     def start_all(self) -> None:
-        for svc in self.services:
-            self._start_service(svc)
+        try:
+            for svc in self.services:
+                self._start_service(svc)
+        except BaseException:
+            try:
+                self.stop_all()
+            except BaseException as cleanup_exc:  # noqa: BLE001
+                print(
+                    "[mcp-mock] WARN: rollback after start_all failure failed: "
+                    f"{cleanup_exc}",
+                    file=sys.stderr,
+                )
+            raise
 
     def _start_service(self, svc: dict) -> None:
         name = svc["name"]
@@ -195,14 +206,52 @@ class MockServiceManager:
                 print(f"[mcp-mock] WARN: '{name}' health check timed out (but process alive)", file=sys.stderr)
 
     def stop_all(self) -> None:
-        for proc in reversed(self.processes):
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        processes = list(reversed(self.processes))
         self.processes.clear()
+        unexpected_error: Exception | None = None
+        interrupt: BaseException | None = None
+        for proc in processes:
+            try:
+                if proc.poll() is not None:
+                    continue
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(
+                    f"[mcp-mock] WARN: failed to stop mock service process: {exc}",
+                    file=sys.stderr,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[mcp-mock] WARN: unexpected error stopping mock service process: {exc}",
+                    file=sys.stderr,
+                )
+                if unexpected_error is None:
+                    unexpected_error = exc
+            except BaseException as exc:  # noqa: BLE001
+                if interrupt is None:
+                    interrupt = exc
+                print(
+                    "[mcp-mock] WARN: interrupted while stopping mock service "
+                    f"process: {exc}",
+                    file=sys.stderr,
+                )
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except BaseException as kill_exc:  # noqa: BLE001
+                    print(
+                        f"[mcp-mock] WARN: best-effort kill failed: {kill_exc}",
+                        file=sys.stderr,
+                    )
+        if interrupt is not None:
+            raise interrupt
+        if unexpected_error is not None:
+            raise unexpected_error
 
     def reset_all(self) -> None:
         """Reset all mock services and clear audit log."""
@@ -377,15 +426,38 @@ class AuditHTTPServer:
     def start(self):
         """Start HTTP server in background thread."""
         handler = self._create_handler()
-        self.server = HTTPServer(("127.0.0.1", self.port), handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        print(f"[mcp-mock] Audit HTTP server started on http://127.0.0.1:{self.port}", file=sys.stderr)
+        server = HTTPServer(("127.0.0.1", self.port), handler)
+        try:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+        except BaseException:
+            try:
+                server.server_close()
+            except Exception as close_exc:  # noqa: BLE001
+                print(
+                    f"[mcp-mock] WARN: failed to close audit server: {close_exc}",
+                    file=sys.stderr,
+                )
+            raise
+        self.server = server
+        self.thread = thread
+        print(
+            f"[mcp-mock] Audit HTTP server started on http://127.0.0.1:{self.port}",
+            file=sys.stderr,
+        )
 
     def stop(self):
         """Stop HTTP server."""
-        if self.server:
-            self.server.shutdown()
+        server, thread = self.server, self.thread
+        self.server = None
+        self.thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
 
 
 def main():
@@ -406,60 +478,87 @@ def main():
     print(f"[mcp-mock] Task: {task_id}", file=sys.stderr)
     print(f"[mcp-mock] Services: {len(manager.services)}, Tools: {len(manager.tool_endpoints)}", file=sys.stderr)
 
-    # Start mock services BEFORE MCP server (unless disabled)
-    if not args.no_start_services:
-        manager.start_all()
-    else:
-        print("[mcp-mock] Skipping service start (assuming already running)", file=sys.stderr)
-
-    # Start audit HTTP server (for claw-eval grading) unless --mcp-only
-    audit_server = None
-    if not args.mcp_only:
-        audit_server = AuditHTTPServer(manager, port=args.http_port)
-        audit_server.start()
-
-    # Now create and run the MCP server
-    from mcp.server.fastmcp import FastMCP
-
-    mcp = FastMCP(
-        name=f"claw-eval-{task_id}",
-        instructions=(
-            f"You are working on claw-eval task: {task_id}. "
-            f"Use the tools below to interact with mock services. "
-            f"Each tool calls the corresponding HTTP endpoint automatically."
-        ),
-    )
-
-    for tool_def in manager.tool_endpoints:
-        name = tool_def["name"]
-        desc = tool_def.get("description", f"Call {name}")
-        url = tool_def.get("endpoint_url", "?")
-        method = tool_def.get("endpoint_method", "POST")
-        schema = tool_def.get("input_schema", {})
-
-        # Build properties dict for the tool decorator
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
-
-        handler = build_tool_handler(manager.call_tool, name, properties, required)
-        handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
-
-        # Register the tool
-        registered = mcp.tool(
-            name=name,
-            description=f"{desc} ({method} {url})",
-        )(handler)
-
-    print(f"[mcp-mock] MCP server running with {len(manager.tool_endpoints)} tools", file=sys.stderr)
-
-    # Run MCP server (stdio transport)
+    audit_server: AuditHTTPServer | None = None
+    primary_failed = False
     try:
+        # Start mock services BEFORE MCP server (unless disabled)
+        if not args.no_start_services:
+            manager.start_all()
+        else:
+            print(
+                "[mcp-mock] Skipping service start (assuming already running)",
+                file=sys.stderr,
+            )
+
+        # Start audit HTTP server (for claw-eval grading) unless --mcp-only
+        if not args.mcp_only:
+            audit_server = AuditHTTPServer(manager, port=args.http_port)
+            audit_server.start()
+
+        # Now create and run the MCP server
+        from mcp.server.fastmcp import FastMCP
+
+        mcp = FastMCP(
+            name=f"claw-eval-{task_id}",
+            instructions=(
+                f"You are working on claw-eval task: {task_id}. "
+                "Use the tools below to interact with mock services. "
+                "Each tool calls the corresponding HTTP endpoint automatically."
+            ),
+        )
+
+        for tool_def in manager.tool_endpoints:
+            name = tool_def["name"]
+            desc = tool_def.get("description", f"Call {name}")
+            url = tool_def.get("endpoint_url", "?")
+            method = tool_def.get("endpoint_method", "POST")
+            schema = tool_def.get("input_schema", {})
+
+            # Build properties dict for the tool decorator
+            properties = schema.get("properties", {})
+            required = schema.get("required", [])
+
+            handler = build_tool_handler(manager.call_tool, name, properties, required)
+            handler.__doc__ = f"{desc}\n\nEndpoint: {method} {url}"
+
+            # Register the tool
+            mcp.tool(
+                name=name,
+                description=f"{desc} ({method} {url})",
+            )(handler)
+
+        print(
+            f"[mcp-mock] MCP server running with {len(manager.tool_endpoints)} tools",
+            file=sys.stderr,
+        )
+
+        # Run MCP server (stdio transport)
         mcp.run()
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
         # Cleanup on exit
-        if audit_server:
-            audit_server.stop()
-        manager.stop_all()
+        teardown_error: BaseException | None = None
+        cleanup_steps: list[tuple[str, Callable[[], None]]] = []
+        if audit_server is not None:
+            cleanup_steps.append(("audit_server.stop", audit_server.stop))
+        cleanup_steps.append(("manager.stop_all", manager.stop_all))
+        for label, action in cleanup_steps:
+            try:
+                action()
+            except BaseException as exc:  # noqa: BLE001
+                print(
+                    f"[mcp-mock] WARN: {label} failed during cleanup: {exc}",
+                    file=sys.stderr,
+                )
+                if teardown_error is None or (
+                    isinstance(teardown_error, Exception)
+                    and not isinstance(exc, Exception)
+                ):
+                    teardown_error = exc
+        if teardown_error is not None and not primary_failed:
+            raise teardown_error
 
 
 if __name__ == "__main__":

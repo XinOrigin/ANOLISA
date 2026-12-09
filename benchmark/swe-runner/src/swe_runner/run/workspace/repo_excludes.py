@@ -16,12 +16,61 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import stat
+import tempfile
 from pathlib import Path
 
 from swe_runner.run.workspace.patch_policy import REPO_EXCLUDE_RULES
 
 logger = logging.getLogger(__name__)
+
+__all__ = ["REPO_EXCLUDE_RULES", "install_repo_exclude_rules"]
+
+
+def _normalize_exclude_line(line: str) -> str:
+    """Normalize unescaped trailing spaces while preserving significant leading spaces."""
+    trimmed = line.rstrip(" ")
+    if len(trimmed) == len(line):
+        return line
+    backslashes = len(trimmed) - len(trimmed.rstrip("\\"))
+    return f"{trimmed} " if backslashes % 2 == 1 else trimmed
+
+
+def _active_exclude_lines(text: str) -> set[str]:
+    """Return exclude entries remaining active in order (respecting ``!`` negations)."""
+    active: set[str] = set()
+    for raw_line in text.split("\n"):
+        line = _normalize_exclude_line(raw_line.removesuffix("\r"))
+        if not line:
+            continue
+        if line.startswith("!"):
+            negated = line[1:]
+            active.discard(negated)
+            if negated.startswith("/"):
+                active.discard(negated[1:])
+        else:
+            active.add(line)
+    return active
+
+
+def _write_exclude_bytes_atomic(exclude_path: Path, data: bytes, *, mode: int) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=str(exclude_path.parent), prefix=".exclude.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, exclude_path)
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
 
 
 def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
@@ -38,7 +87,7 @@ def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
     # treating the file form as a checkout raised FileExistsError out of
     # prepare and failed the instance.
     git_dir = repo_dir / ".git"
-    if not git_dir.is_dir():
+    if git_dir.is_symlink() or not git_dir.is_dir():
         logger.debug(
             "REPO_EXCLUDE_SKIP_NON_REPO instance=%s work_dir=%s",
             instance_id,
@@ -47,16 +96,31 @@ def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
         return
 
     info_dir = git_dir / "info"
+    if info_dir.is_symlink() or (info_dir.exists() and not info_dir.is_dir()):
+        logger.warning("REPO_EXCLUDE_SKIP_INVALID_INFO_DIR instance=%s path=%s", instance_id, info_dir)
+        return
     info_dir.mkdir(parents=True, exist_ok=True)
+
     exclude_path = info_dir / "exclude"
-    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
-    existing_lines = {line.strip() for line in existing.splitlines()}
-    missing = [line for line in REPO_EXCLUDE_RULES if line not in existing_lines]
+    if exclude_path.is_symlink() or (exclude_path.exists() and not exclude_path.is_file()):
+        logger.warning("REPO_EXCLUDE_SKIP_INVALID_EXCLUDE_PATH instance=%s path=%s", instance_id, exclude_path)
+        return
+
+    if exclude_path.exists():
+        target_mode = stat.S_IMODE(exclude_path.stat().st_mode)
+        existing_bytes = exclude_path.read_bytes()
+    else:
+        target_mode = 0o644
+        existing_bytes = b""
+
+    active_lines = _active_exclude_lines(existing_bytes.decode("utf-8", errors="surrogateescape"))
+    missing = [line for line in REPO_EXCLUDE_RULES if line not in active_lines]
     if not missing:
         return
 
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    exclude_path.write_text(existing + prefix + "\n".join(missing) + "\n", encoding="utf-8")
+    prefix = b"" if not existing_bytes or existing_bytes.endswith(b"\n") else b"\n"
+    addition = ("\n".join(missing) + "\n").encode("utf-8")
+    _write_exclude_bytes_atomic(exclude_path, existing_bytes + prefix + addition, mode=target_mode)
     logger.info(
         "REPO_EXCLUDE_INSTALLED instance=%s path=%s added=%d",
         instance_id,

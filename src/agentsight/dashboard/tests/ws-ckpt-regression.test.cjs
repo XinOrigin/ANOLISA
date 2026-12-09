@@ -307,7 +307,7 @@ class ApiRequestError extends Error {
   constructor(status, body) { super(`HTTP ${status}`); this.status = status; this.body = body; }
 }
 
-function loadDialog(api) {
+function loadDialog(api, { getLocalePrefix = () => '' } = {}) {
   const driver = createHooksDriver();
   const code = transpile('src/components/WorkspaceSnapshotDialog.tsx');
   const module = { exports: {} };
@@ -328,14 +328,14 @@ function loadDialog(api) {
   new Function('require', 'module', 'exports', 'document', code)((name) => {
     if (name === 'react') return react;
     if (name === '../i18n') return { useI18n: () => ({ t: (key, params = {}) => {
-      const label = Object.entries(params).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, String(v)), key);
+      const label = Object.entries(params).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, String(v)), `${getLocalePrefix()}${key}`);
       return Object.keys(params).length ? `${label} ${JSON.stringify(params)}` : label;
     } }), useLocaleTag: () => 'en-US' };
     if (name === '../utils/apiClient') return { ApiRequestError };
     if (name === '../utils/wsCkpt') return api;
     throw new Error(`Unexpected dialog dependency: ${name}`);
   }, module, module.exports, documentStub);
-  return { Component: module.exports.WorkspaceSnapshotDialog, driver };
+  return { Component: module.exports.WorkspaceSnapshotDialog, driver, documentStub };
 }
 
 const targetSelection = { snapshot: snapshot('snap-1', '2026-01-02'), scope, restoreEnabled: true };
@@ -367,14 +367,14 @@ const button = (tree, label) => find(tree, (node) => node.type === 'button' && t
 const settle = () => new Promise(setImmediate);
 
 async function mountedDialog(api, selection = targetSelection, restoreBlocked = false, callbacks = {}) {
-  const { Component, driver } = loadDialog(api);
-  const render = (open = true) => driver.render(Component, {
-    selection, open, restoreBlocked, onClose() {}, onRestoreAttentionChange() {}, ...callbacks,
+  const { Component, driver, documentStub } = loadDialog(api, callbacks);
+  const render = (open = true, overrides = {}) => driver.render(Component, {
+    selection, open, restoreBlocked, onClose() {}, onRestoreAttentionChange() {}, ...callbacks, ...overrides,
   });
   const initial = render();
   const effects = initial.effects.map((effect) => effect());
   await settle();
-  return { driver, render, effects };
+  return { driver, render, effects, documentStub };
 }
 
 test('restore requires the writers-stopped checkbox and renders the expected workspace changes', async () => {
@@ -403,7 +403,12 @@ test('restore requires the writers-stopped checkbox and renders the expected wor
   const checkedTree = mounted.render().element;
   button(checkedTree, 'snapshot.confirm').props.onClick();
   await settle();
-  assert.deepEqual(calls.prepare, [[{ workspace: 'ws-1', snapshot_id: 'snap-1' }, restorePreview]]);
+  assert.equal(calls.diff.length, 1);
+  assert.deepEqual(calls.diff[0].slice(0, 1), [{ workspace: 'ws-1', snapshot_id: 'snap-1' }]);
+  assert.ok(calls.diff[0][1] instanceof AbortSignal);
+  assert.equal(calls.prepare.length, 1);
+  assert.deepEqual(calls.prepare[0].slice(0, 2), [{ workspace: 'ws-1', snapshot_id: 'snap-1' }, restorePreview]);
+  assert.ok(calls.prepare[0][2] instanceof AbortSignal);
   assert.deepEqual(calls.execute, [['token-1']]);
 });
 
@@ -692,4 +697,153 @@ test('snapshot ordering retains submillisecond precision before using IDs for ti
   assert.deepEqual(result.step_snapshots['1'].map(row => row.id), ['z-micro-earlier', 'a-nano-later']);
   assert.deepEqual(result.step_snapshots['2'].map(row => row.id), ['a-tie', 'z-tie']);
   assert.deepEqual(result.step_snapshots['3'].map(row => row.id), ['previous-second', 'next-second']);
+});
+
+test('wsCkpt forwards AbortSignal, rejects repeated cursors, and normalizes RFC3339 offsets', async () => {
+  const seenSignals = [];
+  const signal = new AbortController().signal;
+  const sigApi = loadWsCkpt(async (_url, init) => { seenSignals.push(init.signal); return {}; });
+  await sigApi.fetchSnapshotDiff({ workspace: 'ws-1', snapshot_id: 'snap-1' }, signal);
+  await sigApi.prepareSnapshotRestore({ workspace: 'ws-1', snapshot_id: 'snap-1' }, restorePreview, signal);
+  assert.deepEqual(seenSignals, [signal, signal]);
+
+  let requests = 0;
+  const loopApi = loadWsCkpt(async () => {
+    if (++requests > 5) assert.fail('pagination looped on repeated cursor');
+    return {
+      trajectory: atif, scope, association: { revision: 'r1', as_of: 't1' }, step_snapshots: {},
+      completeness: { complete: false, next_cursor: requests === 2 ? 'c2' : 'c1' },
+    };
+  });
+  await assert.rejects(loopApi.fetchWorkspaceSnapshots('session', 'loop'), /repeated a cursor/);
+  assert.equal(requests, 3);
+
+  const tzApi = loadWsCkpt(async () => ({
+    trajectory: atif, scope, completeness: { complete: true, next_cursor: null },
+    step_snapshots: { '1': [
+      snapshot('later-utc', '2026-01-01T00:00:00.200Z'), snapshot('z-same-z', '2026-01-01T00:00:00.100001z'),
+      snapshot('a-same-plus8', '2026-01-01T08:00:00.100001+08:00'), snapshot('earlier-minus5', '2025-12-31T19:00:00.1000005-05:00'),
+    ] },
+  }));
+  const tz = await tzApi.fetchWorkspaceSnapshots('session', 'tz');
+  assert.deepEqual(tz.step_snapshots['1'].map((r) => r.id), ['earlier-minus5', 'a-same-plus8', 'z-same-z', 'later-utc']);
+});
+
+test('unmount aborts in-flight diff and prepare without executing rollback, and StrictMode remount loads cleanly', async () => {
+  const diffPending = [];
+  let preparePending = null;
+  const calls = { execute: 0, attention: [] };
+  const { Component, driver } = loadDialog({
+    fetchSnapshotDiff: (_target, signal) => new Promise((resolve, reject) => { diffPending.push({ signal, resolve, reject }); }),
+    prepareSnapshotRestore: (_target, _preview, signal) => new Promise((resolve, reject) => { preparePending = { signal, resolve, reject }; }),
+    executeSnapshotRestore: async () => { calls.execute += 1; return { status: 'succeeded' }; },
+    fetchSnapshotRestoreResult: async () => ({ evidence: null }),
+  });
+  const render = () => driver.render(Component, {
+    selection: targetSelection, open: true, onClose() {}, onRestoreAttentionChange(v) { calls.attention.push(v); },
+  });
+  const m1 = render();
+  m1.effects[0]();
+  const cleanup1 = m1.effects[1]();
+  assert.equal(diffPending.length, 1);
+  assert.equal(diffPending[0].signal.aborted, false);
+  cleanup1();
+  assert.equal(diffPending[0].signal.aborted, true);
+  const cleanup2 = render().effects[1]();
+  assert.equal(diffPending.length, 2);
+  diffPending[0].resolve({ ...diff, changes: [{ path: 'stale.txt', change_type: 'Added', detail: null }] });
+  await settle();
+  assert.equal(textOf(render().element).includes('stale.txt'), false);
+  diffPending[1].resolve(diff);
+  await settle();
+  assert.ok(textOf(render().element).includes('src/main.rs'));
+  find(render().element, (n) => n.type === 'input').props.onChange({ target: { checked: true } });
+  button(render().element, 'snapshot.confirm').props.onClick();
+  assert.ok(preparePending && !preparePending.signal.aborted);
+  cleanup2();
+  assert.equal(preparePending.signal.aborted, true);
+  preparePending.resolve(confirmation);
+  await settle();
+  assert.equal(calls.execute, 0, 'unmounted prepare must never execute a rollback');
+  assert.deepEqual(calls.attention, [], 'unmounted prepare must not emit restore attention');
+});
+
+test('synchronous close paths are blocked while busy and Tab traps focus inside the modal', async () => {
+  let resolvePrepare, closeCalls = 0, prevented = 0, firstFocused = 0;
+  const mounted = await mountedDialog({
+    fetchSnapshotDiff: async () => diff,
+    prepareSnapshotRestore: () => new Promise((resolve) => { resolvePrepare = resolve; }),
+    executeSnapshotRestore: async () => ({ status: 'succeeded' }),
+  }, targetSelection, false, { onClose() { closeCalls += 1; } });
+  find(mounted.render().element, (n) => n.type === 'input').props.onChange({ target: { checked: true } });
+  const tree = mounted.render().element;
+  button(tree, 'snapshot.confirm').props.onClick();
+  tree.props.onClick({ target: tree, currentTarget: tree });
+  find(tree, (n) => n.props?.role === 'dialog').props.onKeyDown({ key: 'Escape' });
+  find(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'snapshot.close').props.onClick();
+  button(find(tree, (n) => n.type === 'footer'), 'snapshot.close').props.onClick();
+  assert.equal(closeCalls, 0, 'all close paths must respect busyRef synchronously');
+  const busyDialog = find(mounted.render().element, (n) => n.props?.role === 'dialog');
+  const firstBtn = { focus() { firstFocused += 1; } };
+  mounted.documentStub.activeElement = { id: 'body' };
+  busyDialog.props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault() { prevented += 1; },
+    currentTarget: { querySelectorAll: () => [], contains: () => false } });
+  busyDialog.props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault() { prevented += 1; },
+    currentTarget: { querySelectorAll: () => [firstBtn, { focus() {} }], contains: () => false } });
+  assert.deepEqual([prevented, firstFocused], [2, 1]);
+  resolvePrepare(confirmation);
+  await settle();
+});
+
+test('diff refresh errors stay separate from restore failures, clear on recovery, and re-localize', async () => {
+  let diffAttempt = 0, localePrefix = 'en:';
+  const mounted = await mountedDialog({
+    fetchSnapshotDiff: async () => (++diffAttempt === 2 ? Promise.reject(new ApiRequestError(502, { error: '   ' })) : diff),
+    prepareSnapshotRestore: async () => confirmation,
+    executeSnapshotRestore: async () => { throw new ApiRequestError(502, { error: 'writer still active', effect: 'known_no_effect' }); },
+  }, targetSelection, false, { getLocalePrefix: () => localePrefix });
+  find(mounted.render().element, (n) => n.type === 'input').props.onChange({ target: { checked: true } });
+  button(mounted.render().element, 'en:snapshot.confirm').props.onClick();
+  await settle();
+  button(mounted.render().element, 'en:snapshot.refresh').props.onClick();
+  await settle();
+  assert.ok(textOf(mounted.render().element).includes('writer still active'));
+  assert.ok(textOf(mounted.render().element).includes('en:snapshot.requestFailed'));
+  localePrefix = 'zh:';
+  const zhTree = mounted.render().element;
+  assert.ok(textOf(zhTree).includes('zh:snapshot.requestFailed') && textOf(zhTree).includes('writer still active'));
+  button(zhTree, 'zh:snapshot.refresh').props.onClick();
+  await settle();
+  const recovered = mounted.render().element;
+  assert.equal(textOf(recovered).includes('zh:snapshot.requestFailed'), false);
+  assert.ok(textOf(recovered).includes('zh:snapshot.restoreFailed') && textOf(recovered).includes('writer still active'));
+});
+
+test('polling cleanup resets checkingResult and invokes the latest onRestoreAttentionChange callback', async () => {
+  const staleAttention = [], latestAttention = [];
+  let resultCall = 0;
+  const mounted = await mountedDialog({
+    fetchSnapshotDiff: async () => diff, prepareSnapshotRestore: async () => confirmation,
+    executeSnapshotRestore: async () => ({ status: 'unknown' }),
+    fetchSnapshotRestoreResult: async () => (++resultCall === 1
+      ? { evidence: { outcome: { Unknown: { reason: 'still running' } } } }
+      : { evidence: { outcome: { Succeeded: {} } } }),
+  }, targetSelection, false, { onRestoreAttentionChange(v) { staleAttention.push(v); } });
+  find(mounted.render().element, (n) => n.type === 'input').props.onChange({ target: { checked: true } });
+  button(mounted.render().element, 'snapshot.confirm').props.onClick();
+  await settle();
+  const stopFirst = mounted.render().effects.at(-1)();
+  await settle();
+  assert.ok(textOf(mounted.render().element).includes('snapshot.checkingResult'));
+  stopFirst();
+  assert.ok(textOf(mounted.render().element).includes('snapshot.unknown'));
+  assert.equal(textOf(mounted.render().element).includes('snapshot.checkingResult'), false);
+  const reopened = mounted.render(true, { onRestoreAttentionChange(v) { latestAttention.push(v); } });
+  reopened.effects[0]();
+  const stopSecond = reopened.effects.at(-1)();
+  await settle();
+  assert.deepEqual(staleAttention, ['pending']);
+  assert.deepEqual(latestAttention, [null]);
+  assert.ok(textOf(mounted.render().element).includes('snapshot.querySucceeded'));
+  stopSecond();
 });

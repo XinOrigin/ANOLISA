@@ -26,6 +26,19 @@ const IMPACT_KEY = {
 const FILES_PER_PAGE = 20;
 const RESULT_RETRY_DELAYS_MS = [1000, 2000];
 
+type DialogError =
+  | { kind: 'message'; text: string }
+  | { kind: 'key'; key: 'snapshot.requestFailed' | 'snapshot.stalePreview' };
+
+const REQUEST_FAILED_ERROR: DialogError = { kind: 'key', key: 'snapshot.requestFailed' };
+const STALE_PREVIEW_ERROR: DialogError = { kind: 'key', key: 'snapshot.stalePreview' };
+
+const toDialogError = (value: unknown): DialogError => {
+  const raw = value instanceof ApiRequestError ? value.body?.error : undefined;
+  const message = typeof raw === 'string' ? raw.trim() : '';
+  return message ? { kind: 'message', text: message } : REQUEST_FAILED_ERROR;
+};
+
 export const WorkspaceSnapshotDialog: React.FC<{
   selection: SnapshotSelection;
   open: boolean;
@@ -41,82 +54,131 @@ export const WorkspaceSnapshotDialog: React.FC<{
   const [filePage, setFilePage] = useState(0);
   const [busy, setBusy] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [error, setError] = useState('');
+  const [diffError, setDiffError] = useState<DialogError | null>(null);
+  const [restoreError, setRestoreError] = useState<DialogError | null>(null);
   const [confirmation, setConfirmation] = useState<RestoreConfirmation | null>(null);
   const [restoreStatus, setRestoreStatus] = useState<'failed' | 'succeeded' | 'querySucceeded' | null>(null);
   const [checkingResult, setCheckingResult] = useState(false);
   const succeeded = restoreStatus === 'succeeded' || restoreStatus === 'querySucceeded';
   const failed = restoreStatus === 'failed';
   const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const executingRef = useRef(false);
+  const diffRequestIdRef = useRef(0);
+  const diffControllerRef = useRef<AbortController | null>(null);
+  const prepareControllerRef = useRef<AbortController | null>(null);
+  const onRestoreAttentionChangeRef = useRef(onRestoreAttentionChange);
   const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  const errorText = (value: unknown) => value instanceof ApiRequestError && typeof value.body?.error === 'string'
-    ? value.body.error : t('snapshot.requestFailed');
+  useEffect(() => { onRestoreAttentionChangeRef.current = onRestoreAttentionChange; }, [onRestoreAttentionChange]);
+
+  const requestClose = () => { if (!busy && !busyRef.current) onClose(); };
 
   const loadDiff = async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || confirmation || succeeded) return;
+    const reqId = ++diffRequestIdRef.current;
+    const controller = new AbortController();
+    diffControllerRef.current = controller;
     busyRef.current = true;
     setBusy(true);
     setDiff(null);
     setFilePage(0);
     setStopped(false);
-    if (!failed) setError('');
+    setDiffError(null);
     try {
-      const result = await fetchSnapshotDiff(target);
-      if (result.scope.ws_id !== scope.ws_id || result.scope.path !== scope.path || result.snapshot_id !== snapshot.id) {
+      const result = await fetchSnapshotDiff(target, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || diffRequestIdRef.current !== reqId) return;
+      if (!result?.scope || !Array.isArray(result.changes)
+        || result.scope.ws_id !== scope.ws_id || result.scope.path !== scope.path || result.snapshot_id !== snapshot.id) {
         throw new Error('Snapshot target changed');
       }
       setDiff(result);
-    } catch (e) { setError(errorText(e)); }
-    finally { busyRef.current = false; setBusy(false); }
+    } catch (e) {
+      if (!mountedRef.current || controller.signal.aborted || diffRequestIdRef.current !== reqId) return;
+      setDiffError(toDialogError(e));
+    } finally {
+      if (diffControllerRef.current === controller) diffControllerRef.current = null;
+      if (diffRequestIdRef.current === reqId) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    }
   };
 
   // The parent keys this dialog by the fixed selection, never the active round.
-  useEffect(() => { void loadDiff(); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    void loadDiff();
+    return () => {
+      mountedRef.current = false;
+      diffRequestIdRef.current += 1;
+      diffControllerRef.current?.abort();
+      diffControllerRef.current = null;
+      prepareControllerRef.current?.abort();
+      prepareControllerRef.current = null;
+      if (!executingRef.current) busyRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     if (!open) return;
     const previous = document.activeElement as HTMLElement | null;
     dialogRef.current?.focus();
     const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = overflow; previous?.focus(); };
+    return () => { document.body.style.overflow = overflow; if (previous && typeof previous.focus === 'function') previous.focus(); };
   }, [open]);
 
   const restore = async () => {
     if (busyRef.current || !diff?.restore_preview || !stopped || !restoreEnabled || restoreBlocked || confirmation || succeeded) return;
+    const prepareController = new AbortController();
+    prepareControllerRef.current = prepareController;
     busyRef.current = true;
     setBusy(true);
-    setError('');
+    setDiffError(null);
+    setRestoreError(null);
     let prepared: RestoreConfirmation | null = null;
     try {
-      prepared = await prepareSnapshotRestore(target, diff.restore_preview);
+      prepared = await prepareSnapshotRestore(target, diff.restore_preview, prepareController.signal);
+      if (prepareControllerRef.current === prepareController) prepareControllerRef.current = null;
+      if (!mountedRef.current || prepareController.signal.aborted) return;
       setConfirmation(prepared);
       setRestoreStatus(null);
-      onRestoreAttentionChange('pending');
+      onRestoreAttentionChangeRef.current('pending');
+      executingRef.current = true;
       const result = await executeSnapshotRestore(prepared.confirmation_token);
-      if (result.status === 'succeeded') {
+      if (result.status === 'succeeded' && mountedRef.current) {
         setRestoreStatus('succeeded');
-        onRestoreAttentionChange(null);
+        onRestoreAttentionChangeRef.current(null);
       }
     } catch (e) {
+      if (!prepared && (!mountedRef.current || prepareController.signal.aborted)) return;
+      if (!mountedRef.current) return;
       if (!prepared || (e instanceof ApiRequestError && e.body?.effect === 'known_no_effect')) {
         setConfirmation(null);
         setStopped(false);
         setRestoreStatus('failed');
-        onRestoreAttentionChange('failed');
+        onRestoreAttentionChangeRef.current('failed');
         if (!prepared && e instanceof ApiRequestError && e.status === 409) setDiff(null);
       }
-      setError(!prepared && e instanceof ApiRequestError && e.status === 409
-        ? t('snapshot.stalePreview') : errorText(e));
-    } finally { busyRef.current = false; setBusy(false); }
+      setRestoreError(!prepared && e instanceof ApiRequestError && e.status === 409
+        ? STALE_PREVIEW_ERROR : toDialogError(e));
+    } finally {
+      if (prepareControllerRef.current === prepareController) prepareControllerRef.current = null;
+      executingRef.current = false;
+      if (!prepareController.signal.aborted) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
+    }
   };
 
   const cancelRestore = () => {
     if (busyRef.current || !failed) return;
     setRestoreStatus(null);
-    setError('');
-    onRestoreAttentionChange(null);
+    setRestoreError(null);
+    setDiffError(null);
+    onRestoreAttentionChangeRef.current(null);
     onClose();
   };
 
@@ -127,35 +189,34 @@ export const WorkspaceSnapshotDialog: React.FC<{
     let retry: ReturnType<typeof setTimeout> | undefined;
     setCheckingResult(true);
     const check = async (attempt: number) => {
+      if (controller.signal.aborted) return;
       let failure: unknown;
       try {
         const result = await fetchSnapshotRestoreResult(confirmation_token, controller.signal);
         if (controller.signal.aborted) return;
-        const outcome = result.evidence?.outcome;
-        if (outcome && typeof outcome === 'object' && 'Succeeded' in outcome) {
-          setError('');
+        const outcome = result?.evidence?.outcome;
+        if (outcome && typeof outcome === 'object' && Object.prototype.hasOwnProperty.call(outcome, 'Succeeded')) {
+          setRestoreError(null);
           setCheckingResult(false);
           setRestoreStatus('querySucceeded');
-          onRestoreAttentionChange(null);
+          onRestoreAttentionChangeRef.current(null);
           return;
         }
       } catch (e) {
         if (controller.signal.aborted) return;
         failure = e;
       }
+      if (controller.signal.aborted) return;
       const delay = RESULT_RETRY_DELAYS_MS[attempt];
       if (delay !== undefined && !(failure instanceof ApiRequestError && failure.status === 401)) {
-        retry = setTimeout(() => void check(attempt + 1), delay);
+        retry = setTimeout(() => { if (!controller.signal.aborted) void check(attempt + 1); }, delay);
       } else {
-        if (failure) setError(errorText(failure));
+        if (failure) setRestoreError(toDialogError(failure));
         setCheckingResult(false);
       }
     };
     void check(0);
-    return () => {
-      controller.abort();
-      clearTimeout(retry);
-    };
+    return () => { controller.abort(); clearTimeout(retry); if (mountedRef.current) setCheckingResult(false); };
   }, [open, confirmation, busy, succeeded]);
 
   const changes = diff?.changes ?? [];
@@ -177,21 +238,30 @@ export const WorkspaceSnapshotDialog: React.FC<{
     return result;
   }, {} as Partial<Record<FileChange['change_type'], number>>);
 
+  const resolveError = (err: DialogError | null) =>
+    err === null ? '' : err.kind === 'message' ? err.text : t(err.key);
+  const diffErrorText = resolveError(diffError);
+  const restoreErrorText = resolveError(restoreError);
+
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4" onClick={e => {
-      if (e.target === e.currentTarget && !busy) onClose();
+      if (e.target === e.currentTarget) requestClose();
     }}>
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="snapshot-title"
         className="flex max-h-[90vh] w-full max-w-xl flex-col rounded-2xl bg-white shadow-2xl outline-none"
         onKeyDown={e => {
-          if (e.key === 'Escape' && !busy) onClose();
+          if (e.key === 'Escape') { requestClose(); return; }
           if (e.key !== 'Tab') return;
           const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'));
           const first = items[0], last = items[items.length - 1];
-          const fromDialog = document.activeElement === e.currentTarget;
-          if (e.shiftKey && (document.activeElement === first || fromDialog)) { e.preventDefault(); last?.focus(); }
-          else if (!e.shiftKey && (document.activeElement === last || fromDialog)) { e.preventDefault(); first?.focus(); }
+          if (!first || !last) { e.preventDefault(); return; }
+          const outside = typeof e.currentTarget.contains === 'function'
+            ? !e.currentTarget.contains(document.activeElement)
+            : document.activeElement === e.currentTarget;
+          const fromDialog = document.activeElement === e.currentTarget || outside;
+          if (e.shiftKey && (document.activeElement === first || fromDialog)) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && (document.activeElement === last || fromDialog)) { e.preventDefault(); first.focus(); }
         }}>
         <header className="flex items-start justify-between gap-4 border-b border-gray-100 px-6 py-5">
           <div className="min-w-0">
@@ -200,7 +270,7 @@ export const WorkspaceSnapshotDialog: React.FC<{
             </h2>
             <p className="mt-1 text-sm text-gray-500">{new Date(snapshot.meta.created_at).toLocaleString(locale)}</p>
           </div>
-          <button type="button" aria-label={t('snapshot.close')} disabled={busy} onClick={onClose}
+          <button type="button" aria-label={t('snapshot.close')} disabled={busy} onClick={requestClose}
             className="rounded-lg px-2 text-2xl text-gray-400 hover:bg-gray-100 disabled:opacity-40">×</button>
         </header>
         <div ref={bodyRef} className="min-h-0 space-y-4 overflow-y-auto px-6 py-4">
@@ -223,7 +293,7 @@ export const WorkspaceSnapshotDialog: React.FC<{
                   <span className="min-w-0 flex-1 break-all font-mono text-gray-700">{change.path}{change.detail && <small className="block font-sans text-gray-500">{change.detail}</small>}</span>
                   <span className="shrink-0 text-xs text-gray-500">{t(IMPACT_KEY[change.change_type])}</span>
                 </li>)}
-                {diff.changes.length === 0 && <li className="p-4 text-sm text-gray-500">{t('snapshot.noChanges')}</li>}
+                {changes.length === 0 && <li className="p-4 text-sm text-gray-500">{t('snapshot.noChanges')}</li>}
               </ul>
               <section className="rounded-xl bg-gray-50 p-4 text-sm text-gray-700">
                 <h3 className="font-semibold">{t('snapshot.impactTitle')}</h3>
@@ -242,8 +312,9 @@ export const WorkspaceSnapshotDialog: React.FC<{
           </div>}
           {failed ? <div role="alert" className="space-y-1 break-words rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900">
             <p className="font-medium">{t('snapshot.restoreFailed')}</p>
-            {error && <p>{error}</p>}
-          </div> : error && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+            {restoreErrorText && <p>{restoreErrorText}</p>}
+          </div> : restoreErrorText && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-700">{restoreErrorText}</p>}
+          {diffErrorText && <p role="alert" className="break-words rounded-lg bg-red-50 p-3 text-sm text-red-700">{diffErrorText}</p>}
         </div>
         <footer className="shrink-0 space-y-3 border-t border-gray-100 px-6 py-4">
           {pageCount > 1 && !succeeded && <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
@@ -258,7 +329,7 @@ export const WorkspaceSnapshotDialog: React.FC<{
           </div>}
           {pageCount > 1 && restoreControls}
           <div className="flex flex-wrap justify-end gap-3">
-            <button type="button" disabled={busy} onClick={onClose} className="rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40">{t('snapshot.close')}</button>
+            <button type="button" disabled={busy} onClick={requestClose} className="rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40">{t('snapshot.close')}</button>
             {!succeeded && <>
               {(failed || confirmation) && <button type="button" disabled={busy || !failed} onClick={cancelRestore}
                 className="rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-40">{t('snapshot.cancelRestore')}</button>}

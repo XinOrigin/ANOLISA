@@ -71,9 +71,31 @@ function post<T>(path: string, body: unknown, redirectOnUnauthorized = true, sig
   }, redirectOnUnauthorized);
 }
 
+const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/;
+
 function snapshotTimeKey(timestamp: string): string {
-  // ws-ckpt emits UTC with variable fractional precision; Date would discard nanoseconds.
-  return timestamp.replace(/(?:\.(\d+))?Z$/, (_match, fraction: string = '') => `.${fraction.padEnd(9, '0')}Z`);
+  // Preserve nanosecond precision and normalize RFC3339 timezone offsets to UTC.
+  const match = RFC3339_RE.exec(timestamp);
+  if (!match) return timestamp;
+  const [, year, month, day, hour, minute, second, fraction = '', zulu, sign, offH, offM] = match;
+  const nanos = fraction.slice(0, 9).padEnd(9, '0');
+  if (zulu || (offH === '00' && offM === '00')) {
+    return `${year}-${month}-${day}T${hour}:${minute}:${second}.${nanos}Z`;
+  }
+  const offsetHours = Number(offH);
+  const offsetMinutesOnly = Number(offM);
+  if (offsetHours >= 24 || offsetMinutesOnly >= 60) return timestamp;
+  const offsetMinutes = (offsetHours * 60 + offsetMinutesOnly) * (sign === '+' ? 1 : -1);
+  const baseMs = Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`);
+  const utcMs = baseMs - offsetMinutes * 60_000;
+  if (!Number.isFinite(utcMs)) return timestamp;
+  return `${new Date(utcMs).toISOString().replace(/\.\d{3}Z$/, '')}.${nanos}Z`;
+}
+
+function compareSnapshotTime(left: string, right: string): number {
+  const a = snapshotTimeKey(left);
+  const b = snapshotTimeKey(right);
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** Read every page before attaching rows; early pages may contain only unassigned snapshots. */
@@ -88,8 +110,13 @@ async function readSnapshotPages(
 ): Promise<SnapshotBatch> {
   // Let the viewer check workspace availability before redirecting a loopback 401.
   const batch = await apiFetch<SnapshotBatch>(url, { signal }, false);
+  const seenCursors = new Set<string>();
   let cursor = batch.completeness?.next_cursor;
   while (cursor) {
+    if (seenCursors.has(cursor)) {
+      throw new Error('Snapshot pagination repeated a cursor; reload the trajectory');
+    }
+    seenCursors.add(cursor);
     let page: SnapshotBatch;
     try {
       page = await apiFetch<SnapshotBatch>(`${url}?cursor=${encodeURIComponent(cursor)}`, { signal }, false);
@@ -105,13 +132,16 @@ async function readSnapshotPages(
       throw new Error('Snapshot page changed; reload the trajectory');
     }
     for (const [stepId, rows] of Object.entries(page.step_snapshots)) {
-      batch.step_snapshots[stepId] = [...(batch.step_snapshots[stepId] ?? []), ...rows];
+      const existing = Object.prototype.hasOwnProperty.call(batch.step_snapshots, stepId)
+        ? (batch.step_snapshots[stepId] ?? [])
+        : [];
+      batch.step_snapshots[stepId] = [...existing, ...rows];
     }
     batch.completeness = page.completeness;
     cursor = page.completeness?.next_cursor;
   }
   for (const rows of Object.values(batch.step_snapshots)) {
-    rows.sort((a, b) => snapshotTimeKey(a.meta.created_at).localeCompare(snapshotTimeKey(b.meta.created_at)) || a.id.localeCompare(b.id));
+    rows.sort((a, b) => compareSnapshotTime(a.meta.created_at, b.meta.created_at) || a.id.localeCompare(b.id));
   }
   return batch;
 }
@@ -236,9 +266,11 @@ export function snapshotsMatchDocument(batch: SnapshotBatch, doc: AtifDocument):
   return jsonText(normalizeSteps(batch.trajectory.steps)) === jsonText(normalizeSteps(doc.steps));
 }
 
-export const fetchSnapshotDiff = (target: SnapshotTarget) => post<SnapshotDiff>('diff', target);
-export const prepareSnapshotRestore = (target: SnapshotTarget, expected_preview: RestorePreview) =>
-  post<RestoreConfirmation>('restore/prepare', { target, writers_stopped: true, expected_preview });
+export const fetchSnapshotDiff = (target: SnapshotTarget, signal?: AbortSignal) =>
+  post<SnapshotDiff>('diff', target, true, signal);
+export const prepareSnapshotRestore = (
+  target: SnapshotTarget, expected_preview: RestorePreview, signal?: AbortSignal,
+) => post<RestoreConfirmation>('restore/prepare', { target, writers_stopped: true, expected_preview }, true, signal);
 export const executeSnapshotRestore = (confirmation_token: string) =>
   post<{ status: 'succeeded' | 'unknown' }>('restore/execute', { confirmation_token });
 export const fetchSnapshotRestoreResult = (confirmation_token: string, signal?: AbortSignal) =>

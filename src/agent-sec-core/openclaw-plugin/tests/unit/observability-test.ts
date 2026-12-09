@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   buildOpenClawObservabilityRecord,
   observability,
 } from "../../src/capabilities/observability.js";
+import { deriveToolResultError } from "../../src/helpers/observability/extractors.js";
+import { formatSafeError, jsonByteLength } from "../../src/helpers/observability/helpers.js";
+import { buildMetrics } from "../../src/helpers/observability/metrics.js";
 import {
   _resetCliMock,
   _setCliMock,
@@ -1216,6 +1220,133 @@ describe("observability", () => {
     const payload2 = JSON.parse(lastRecordStdin);
     assert.equal("result" in payload2.metrics, false);
     assert.equal(payload2.metrics.duration_ms, 25);
+  });
+
+  it("returns undefined for unknown or prototype hook names without throwing", () => {
+    const valid = { sessionId: "s-1", runId: "r-1", toolCallId: "t-1", prompt: "hi" };
+    for (const badHook of ["before_model_resolve", "toString", "constructor", "__proto__"]) {
+      assert.equal(buildOpenClawObservabilityRecord(badHook as never, valid, {}), undefined);
+      assert.deepEqual(buildMetrics(badHook as never, valid, {}), {});
+    }
+  });
+
+  it("extracts snake_case and toolUseId metadata and isolates throwing trace getters", () => {
+    const event = {
+      session_id: "s-snake", run_id: "r-snake", tool_use_id: "tu-snake", call_id: "c-snake",
+      session_key: "sk-snake", tool_name: "exec", params: { command: "ls" },
+      get trace() { throw new Error("trace getter failed"); },
+    };
+    const payload = buildOpenClawObservabilityRecord("before_tool_call", event, {
+      trace: { trace_id: "tr-1", span_id: "sp-1", parent_span_id: "psp-1" },
+    });
+    assert.ok(payload);
+    assert.deepEqual(payload.metadata, {
+      traceId: "tr-1", spanId: "sp-1", parentSpanId: "psp-1", runId: "r-snake",
+      sessionId: "s-snake", sessionKey: "sk-snake", toolCallId: "tu-snake", callId: "c-snake",
+    });
+    assert.equal(payload.metrics.tool_name, "exec");
+    assertMetricsAllowedByAgentSecSchema(payload);
+  });
+
+  it("rejects negative or non-integer metrics and falls back across blank or invalid fields", () => {
+    const input = buildOpenClawObservabilityRecord("llm_input", {
+      sessionId: "s-num", runId: "r-num", userInput: "", user_input: "real user text",
+      prompt: "   ", llm_input: "effective prompt", historyMessagesCount: -1,
+      historyMessages: "bad", messages: [{ role: "user" }, { role: "assistant" }],
+      imagesCount: 1.5, images: ["img1"], contextWindowUtilization: -0.2, context_window_utilization: -0,
+    }, {});
+    assert.ok(input);
+    assert.deepEqual(input.metrics, {
+      prompt: "effective prompt", user_input: "real user text", history_messages_count: 2, images_count: 1,
+      context_window_utilization: 0, pii_scan_input_sha256: createHash("sha256").update("real user text", "utf8").digest("hex"),
+    });
+    assert.ok(Object.is(input.metrics.context_window_utilization, 0));
+    assertMetricsAllowedByAgentSecSchema(input);
+
+    const ended = buildOpenClawObservabilityRecord("model_call_ended", {
+      sessionId: "s-num", runId: "r-num", latencyMs: -10, durationMs: 42.5,
+      requestPayloadBytes: -5, request_payload_bytes: 128, responseStreamBytes: 1.5,
+      timeToFirstByteMs: Number.NaN, outcome: "  ok  ", errorCategory: "", error_category: "RateLimit",
+    }, {});
+    assert.ok(ended);
+    assert.deepEqual(ended.metrics, { latency_ms: 42.5, outcome: "ok", error_category: "RateLimit", request_payload_bytes: 128 });
+    assertMetricsAllowedByAgentSecSchema(ended);
+
+    const agentEnd = buildOpenClawObservabilityRecord("agent_end", {
+      sessionId: "s-num", runId: "r-num", success: true, error: "  ",
+      durationMs: -5, totalApiCalls: 1.5, total_api_calls: 2, totalToolCalls: -1, model_id: "gpt-5.4",
+    }, {});
+    assert.ok(agentEnd);
+    assert.deepEqual(agentEnd.metrics, { success: true, total_api_calls: 2, final_model_id: "gpt-5.4" });
+    assertMetricsAllowedByAgentSecSchema(agentEnd);
+  });
+
+  it("extracts toolCall arguments, Responses call_id, snake_case stop_reason, and skips fake blocks", () => {
+    const payload = buildOpenClawObservabilityRecord("llm_output", {
+      sessionId: "s-tc", runId: "r-tc", response: "", assistantTexts: "bad", assistant_texts: ["Answer", "   "],
+      lastAssistant: {
+        stop_reason: "tool_use",
+        content: [
+          { id: "blk-1", name: null, text: "plain" }, { id: "blk-2", function: null },
+          { type: "toolCall", id: "pi-1", name: "exec", arguments: { command: "pwd" } },
+          { type: "function_call", call_id: "fc-1", name: "read", arguments: "{\"path\":\"a.ts\"}" },
+          { type: "function", id: "fc-1", function: { name: "read", arguments: { path: "dup" } } },
+          { type: "function", id: "obj-1", function: { name: "write", arguments: { ok: true } } },
+          { type: "toolUse", id: "fb-1", name: "stat", arguments: "  ", input: { file: "b.ts" } },
+        ],
+      },
+    }, {});
+    assert.ok(payload);
+    assert.deepEqual(payload.metrics, {
+      response: "Answer", output_kind: "tool_use", stop_reason: "tool_use", assistant_texts_count: 2, tool_calls_count: 4,
+      tool_calls: [
+        { toolCallId: "pi-1", toolName: "exec", parameters: { command: "pwd" } },
+        { toolCallId: "fc-1", toolName: "read", parameters: { path: "a.ts" } },
+        { toolCallId: "obj-1", toolName: "write", parameters: { ok: true } },
+        { toolCallId: "fb-1", toolName: "stat", parameters: { file: "b.ts" } },
+      ],
+    });
+    assertMetricsAllowedByAgentSecSchema(payload);
+    assert.deepEqual(buildOpenClawObservabilityRecord("llm_output", { sessionId: "s-tc", runId: "r-tc", response: "", stop_reason: "error" }, {})?.metrics, { output_kind: "error", stop_reason: "error" });
+    assert.deepEqual(buildOpenClawObservabilityRecord("llm_output", { sessionId: "s-tc", runId: "r-tc", lastAssistant: { stop_reason: "tool_use" } }, {})?.metrics, { output_kind: "tool_use", stop_reason: "tool_use" });
+  });
+
+  it("derives tool errors across snake_case exit_code, MCP isError, blank fields, and throwing getters", () => {
+    assert.equal(deriveToolResultError({ exit_code: 2, content: "boom" }), "boom");
+    assert.equal(deriveToolResultError({ isError: true, content: ["line1", "line2"] }), "line1\nline2");
+    assert.equal(deriveToolResultError("EACCES: denied", true), "EACCES: denied");
+    assert.equal(deriveToolResultError({ details: { status: "", exitCode: 1, error: "  ", aggregated: "failed" } }), "failed");
+    assert.equal(deriveToolResultError({ details: { exitCode: 0.5 }, content: "non-int" }), undefined);
+
+    const afterTool = buildOpenClawObservabilityRecord("after_tool_call", {
+      sessionId: "s-err", runId: "r-err", toolCallId: "t-err", error: "", durationMs: -1, resultSizeBytes: -10,
+      result: { status: "FAILED", exit_code: -15, content: "killed" },
+    }, {});
+    assert.ok(afterTool);
+    assert.equal(afterTool.metrics.error, "killed");
+    assert.equal(afterTool.metrics.status, "FAILED");
+    assert.equal(afterTool.metrics.exit_code, -15);
+    assert.equal(afterTool.metrics.duration_ms, undefined);
+    assert.equal(typeof afterTool.metrics.result_size_bytes, "number");
+    assertMetricsAllowedByAgentSecSchema(afterTool);
+
+    const throwing = buildOpenClawObservabilityRecord("after_tool_call", {
+      sessionId: "s-err", runId: "r-err", toolCallId: "t-err", exitCode: 2, durationMs: 15,
+      result: { content: "cmd failed", get details() { throw new Error("details getter failed"); } },
+    }, {});
+    assert.equal(throwing?.metrics.error, "cmd failed");
+    assert.equal(throwing?.metrics.exit_code, 2);
+    assert.equal(throwing?.metrics.duration_ms, 15);
+  });
+
+  it("formats malformed and cross-realm errors safely and ignores unserializable byte lengths", () => {
+    const badGetter = Object.defineProperty(new Error("x"), "name", { get() { throw new Error("nested"); } });
+    assert.equal(formatSafeError(null), "null");
+    assert.equal(formatSafeError(runInNewContext("new RangeError('boom')")), "RangeError");
+    assert.equal(formatSafeError(Object.assign(new Error("x"), { name: Symbol("bad") })), "Error");
+    assert.equal(formatSafeError(Object.assign(new Error("x"), { name: "   " })), "Error");
+    assert.equal(formatSafeError(badGetter), "Error");
+    for (const value of [undefined, () => 1, 1n, { toJSON: () => undefined }]) assert.equal(jsonByteLength(value), undefined);
   });
 
 });

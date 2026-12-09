@@ -1,5 +1,18 @@
 import type { UnknownRecord } from "./types.js";
 
+export function hasOwnKey<T extends object>(record: T, key: PropertyKey): key is keyof T {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+export function getProperty(record: UnknownRecord | undefined, key: string): unknown {
+  if (record === undefined) return undefined;
+  try {
+    return record[key];
+  } catch {
+    return undefined;
+  }
+}
+
 export function compactRecord(record: UnknownRecord): UnknownRecord {
   const compacted: UnknownRecord = {};
   for (const [key, value] of Object.entries(record)) {
@@ -21,6 +34,13 @@ export function rawString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+export function firstNonEmptyRawString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) return value;
+  }
+  return undefined;
+}
+
 export function firstString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === "string" && value.trim()) {
@@ -31,13 +51,40 @@ export function firstString(...values: unknown[]): string | undefined {
 }
 
 export function getNumber(record: UnknownRecord | undefined, key: string): number | undefined {
-  const value = record?.[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  const value = getProperty(record, key);
+  return typeof value === "number" && Number.isFinite(value) ? (value === 0 ? 0 : value) : undefined;
 }
 
-export function getBoolean(record: UnknownRecord | undefined, key: string): boolean | undefined {
-  const value = record?.[key];
-  return typeof value === "boolean" ? value : undefined;
+function findNumber(
+  record: UnknownRecord | undefined,
+  keys: readonly string[],
+  predicate: (value: number) => boolean,
+): number | undefined {
+  for (const key of keys) {
+    const value = getNumber(record, key);
+    if (value !== undefined && predicate(value)) return value;
+  }
+  return undefined;
+}
+
+export function getNonNegativeNumber(record: UnknownRecord | undefined, ...keys: string[]): number | undefined {
+  return findNumber(record, keys, (value) => value >= 0);
+}
+
+export function getInteger(record: UnknownRecord | undefined, ...keys: string[]): number | undefined {
+  return findNumber(record, keys, Number.isSafeInteger);
+}
+
+export function getNonNegativeInteger(record: UnknownRecord | undefined, ...keys: string[]): number | undefined {
+  return findNumber(record, keys, (value) => Number.isSafeInteger(value) && value >= 0);
+}
+
+export function getBoolean(record: UnknownRecord | undefined, ...keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = getProperty(record, key);
+    if (typeof value === "boolean") return value;
+  }
+  return undefined;
 }
 
 export function isNonEmptyString(value: unknown): value is string {
@@ -53,20 +100,42 @@ export function getArray(value: unknown): unknown[] | undefined {
   return Array.isArray(value) ? value : undefined;
 }
 
+export function firstArray(...values: unknown[]): unknown[] | undefined {
+  for (const value of values) {
+    if (Array.isArray(value)) return value;
+  }
+  return undefined;
+}
+
 export function jsonByteLength(value: unknown): number | undefined {
   if (value === undefined) {
     return undefined;
   }
   try {
-    return Buffer.byteLength(JSON.stringify(value), "utf8");
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" ? Buffer.byteLength(serialized, "utf8") : undefined;
   } catch {
     return undefined;
   }
 }
 
 export function formatSafeError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.name || "Error";
+  if (error === null) return "null";
+  let isError = false;
+  if (typeof error === "object") {
+    try {
+      isError = error instanceof Error || Object.prototype.toString.call(error) === "[object Error]";
+    } catch {
+      isError = false;
+    }
+  }
+  if (isError) {
+    try {
+      const name = (error as { name?: unknown }).name;
+      return typeof name === "string" && name.trim().length > 0 ? name.trim() : "Error";
+    } catch {
+      return "Error";
+    }
   }
   return typeof error;
 }

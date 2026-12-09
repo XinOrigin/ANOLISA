@@ -9,12 +9,17 @@ import {
   asRecord,
   compactRecord,
   countHistoryMessages,
+  firstArray,
+  firstNonEmptyRawString,
   firstString,
   getArray,
   getBoolean,
-  getNumber,
+  getInteger,
+  getNonNegativeInteger,
+  getNonNegativeNumber,
+  getProperty,
+  isNonEmptyString,
   jsonByteLength,
-  rawString,
 } from "./helpers.js";
 import { deriveToolResultError } from "./extractors.js";
 
@@ -38,42 +43,41 @@ export function buildMetrics(
       return buildBeforeToolCallMetrics(event);
     case "after_tool_call":
       return buildAfterToolCallMetrics(event);
+    default:
+      return {};
+  }
+}
+
+function safePiiHash(extractText: () => string): string | undefined {
+  try {
+    return piiScanInputSha256(extractText());
+  } catch {
+    return undefined;
   }
 }
 
 function buildLlmInputMetrics(event: unknown, ctx: unknown): UnknownRecord {
   const record = asRecord(event);
   const ctxRecord = asRecord(ctx);
-  const systemPrompt = rawString(record?.systemPrompt) ?? rawString(record?.system_prompt);
-  const prompt =
-    rawString(record?.prompt) ??
-    rawString(record?.llmInput) ??
-    rawString(record?.llm_input);
-  const userInput =
-    rawString(record?.userInput) ??
-    rawString(record?.user_input) ??
-    rawString(record?.userPrompt) ??
-    rawString(record?.user_prompt);
+  const systemPrompt = firstNonEmptyRawString(record?.systemPrompt, record?.system_prompt);
+  const prompt = firstNonEmptyRawString(record?.prompt, record?.llmInput, record?.llm_input);
+  const userInput = firstNonEmptyRawString(record?.userInput, record?.user_input, record?.userPrompt, record?.user_prompt);
   const images = getArray(record?.images);
 
   return compactRecord({
     prompt,
     system_prompt: systemPrompt,
     user_input: userInput,
-    pii_scan_input_sha256: piiScanInputSha256(inboundPiiScanText(event)),
+    pii_scan_input_sha256: safePiiHash(() => inboundPiiScanText(event)),
     history_messages_count:
-      getNumber(record, "historyMessagesCount") ??
-      getNumber(record, "history_messages_count") ??
-      countHistoryMessages(record?.historyMessages ?? record?.history_messages ?? record?.messages),
+      getNonNegativeInteger(record, "historyMessagesCount", "history_messages_count") ??
+      countHistoryMessages(firstArray(record?.historyMessages, record?.history_messages, record?.messages)),
     model_id: modelId(record, ctxRecord),
     model_provider: modelProvider(record, ctxRecord),
     images_count:
-      getNumber(record, "imagesCount") ??
-      getNumber(record, "images_count") ??
+      getNonNegativeInteger(record, "imagesCount", "images_count") ??
       (images === undefined ? undefined : images.length),
-    context_window_utilization:
-      getNumber(record, "contextWindowUtilization") ??
-      getNumber(record, "context_window_utilization"),
+    context_window_utilization: getNonNegativeNumber(record, "contextWindowUtilization", "context_window_utilization"),
   });
 }
 
@@ -91,38 +95,30 @@ function buildModelCallStartedMetrics(event: unknown, ctx: unknown): UnknownReco
 function buildModelCallEndedMetrics(event: unknown): UnknownRecord {
   const record = asRecord(event);
   return compactRecord({
-    latency_ms:
-      getNumber(record, "latencyMs") ??
-      getNumber(record, "latency_ms") ??
-      getNumber(record, "durationMs") ??
-      getNumber(record, "duration_ms"),
-    outcome: rawString(record?.outcome),
-    error_category: rawString(record?.errorCategory) ?? rawString(record?.error_category),
-    failure_kind: rawString(record?.failureKind) ?? rawString(record?.failure_kind),
-    request_payload_bytes:
-      getNumber(record, "requestPayloadBytes") ?? getNumber(record, "request_payload_bytes"),
-    response_stream_bytes:
-      getNumber(record, "responseStreamBytes") ?? getNumber(record, "response_stream_bytes"),
-    time_to_first_byte_ms:
-      getNumber(record, "timeToFirstByteMs") ?? getNumber(record, "time_to_first_byte_ms"),
-    upstream_request_id_hash:
-      rawString(record?.upstreamRequestIdHash) ?? rawString(record?.upstream_request_id_hash),
+    latency_ms: getNonNegativeNumber(record, "latencyMs", "latency_ms", "durationMs", "duration_ms"),
+    outcome: firstString(record?.outcome),
+    error_category: firstString(record?.errorCategory, record?.error_category),
+    failure_kind: firstString(record?.failureKind, record?.failure_kind),
+    request_payload_bytes: getNonNegativeInteger(record, "requestPayloadBytes", "request_payload_bytes"),
+    response_stream_bytes: getNonNegativeInteger(record, "responseStreamBytes", "response_stream_bytes"),
+    time_to_first_byte_ms: getNonNegativeNumber(record, "timeToFirstByteMs", "time_to_first_byte_ms"),
+    upstream_request_id_hash: firstString(record?.upstreamRequestIdHash, record?.upstream_request_id_hash),
   });
 }
 
 function buildLlmOutputMetrics(event: unknown, ctx: unknown): UnknownRecord {
   const record = asRecord(event);
-  const assistantTextItems = getArray(record?.assistantTexts ?? record?.assistant_texts);
-  const assistantTexts = getStringArray(record?.assistantTexts ?? record?.assistant_texts);
-  const lastAssistant = record?.lastAssistant ?? record?.last_assistant;
-  const lastAssistantRecord = asRecord(lastAssistant);
-  const response =
-    rawString(record?.response) ??
-    rawString(lastAssistant) ??
-    rawString(record?.last_assistant) ??
-    lastString(assistantTexts);
+  const assistantTextItems = firstArray(record?.assistantTexts, record?.assistant_texts);
+  const assistantTexts = getStringArray(assistantTextItems);
+  const lastAssistantRecord = asRecord(record?.lastAssistant) ?? asRecord(record?.last_assistant);
+  const response = firstNonEmptyRawString(
+    record?.response,
+    record?.lastAssistant,
+    record?.last_assistant,
+    lastNonEmptyString(assistantTexts),
+  );
   const stopReason =
-    firstString(lastAssistantRecord?.stopReason, lastAssistantRecord?.stop_reason) ??
+    firstString(lastAssistantRecord?.stopReason, lastAssistantRecord?.stop_reason, record?.stopReason, record?.stop_reason) ??
     (response === undefined ? undefined : "stop");
   const toolCalls = extractToolCallSummaries(record, lastAssistantRecord);
   const toolCallsCount = toolCalls.length;
@@ -141,22 +137,19 @@ function buildAgentEndMetrics(event: unknown): UnknownRecord {
   const record = asRecord(event);
   return compactRecord({
     success: getBoolean(record, "success"),
-    error: rawString(record?.error),
-    duration_ms:
-      getNumber(record, "durationMs") ??
-      getNumber(record, "duration_ms") ??
-      getNumber(record, "duration"),
-    total_api_calls: getNumber(record, "totalApiCalls") ?? getNumber(record, "total_api_calls"),
-    total_tool_calls:
-      getNumber(record, "totalToolCalls") ?? getNumber(record, "total_tool_calls"),
+    error: firstNonEmptyRawString(record?.error),
+    duration_ms: getNonNegativeNumber(record, "durationMs", "duration_ms", "duration"),
+    total_api_calls: getNonNegativeInteger(record, "totalApiCalls", "total_api_calls"),
+    total_tool_calls: getNonNegativeInteger(record, "totalToolCalls", "total_tool_calls"),
     final_model_id:
-      firstString(record?.finalModelId, record?.final_model_id, record?.model, record?.modelId),
+      firstString(record?.finalModelId, record?.final_model_id, record?.model, record?.modelId, record?.model_id),
     final_model_provider:
       firstString(
         record?.finalModelProvider,
         record?.final_model_provider,
         record?.provider,
         record?.modelProvider,
+        record?.model_provider,
       ),
   });
 }
@@ -164,7 +157,7 @@ function buildAgentEndMetrics(event: unknown): UnknownRecord {
 function buildBeforeToolCallMetrics(event: unknown): UnknownRecord {
   const record = asRecord(event);
   return compactRecord({
-    tool_name: rawString(record?.toolName) ?? rawString(record?.tool_name),
+    tool_name: firstString(record?.toolName, record?.tool_name),
     parameters: record?.params ?? record?.parameters ?? record?.args,
   });
 }
@@ -172,34 +165,36 @@ function buildBeforeToolCallMetrics(event: unknown): UnknownRecord {
 function buildAfterToolCallMetrics(event: unknown): UnknownRecord {
   const record = asRecord(event);
   const resultRecord = asRecord(record?.result);
-  const details = asRecord(resultRecord?.details);
+  const details = asRecord(getProperty(resultRecord, "details"));
+  const explicitIsError = getBoolean(record, "isError", "is_error");
+  const eventStatus = firstString(record?.status, record?.toolStatus, record?.tool_status);
+  const eventExitCode = getInteger(record, "exitCode", "exit_code");
+  const status = eventStatus ?? firstString(getProperty(details, "status"), getProperty(resultRecord, "status"));
+  const exitCode =
+    eventExitCode ??
+    getInteger(details, "exitCode", "exit_code") ??
+    getInteger(resultRecord, "exitCode", "exit_code");
+  const normalizedEventStatus = eventStatus?.toLowerCase();
+  const hasEventError =
+    explicitIsError === true ||
+    normalizedEventStatus === "error" ||
+    normalizedEventStatus === "failed" ||
+    (eventExitCode !== undefined && eventExitCode !== 0);
   const error =
-    rawString(record?.error) ??
-    deriveToolResultError(record?.result, getBoolean(record, "isError") ?? getBoolean(record, "is_error"));
+    firstNonEmptyRawString(record?.error) ??
+    deriveToolResultError(record?.result, hasEventError ? true : explicitIsError);
 
   return compactRecord({
     result: record?.result,
     error,
-    pii_scan_input_sha256: piiScanInputSha256(afterToolCallPiiScanText(event)),
+    pii_scan_input_sha256: safePiiHash(() => afterToolCallPiiScanText(event)),
     duration_ms:
-      getNumber(record, "durationMs") ??
-      getNumber(record, "duration_ms") ??
-      getNumber(record, "duration") ??
-      getNumber(details, "durationMs") ??
-      getNumber(details, "duration_ms"),
-    status:
-      rawString(record?.status) ??
-      rawString(record?.toolStatus) ??
-      rawString(record?.tool_status) ??
-      rawString(details?.status),
-    exit_code:
-      getNumber(record, "exitCode") ??
-      getNumber(record, "exit_code") ??
-      getNumber(details, "exitCode") ??
-      getNumber(details, "exit_code"),
+      getNonNegativeNumber(record, "durationMs", "duration_ms", "duration") ??
+      getNonNegativeNumber(details, "durationMs", "duration_ms"),
+    status,
+    exit_code: exitCode,
     result_size_bytes:
-      getNumber(record, "resultSizeBytes") ??
-      getNumber(record, "result_size_bytes") ??
+      getNonNegativeInteger(record, "resultSizeBytes", "result_size_bytes") ??
       jsonByteLength(record?.result),
   });
 }
@@ -227,8 +222,12 @@ function getStringArray(value: unknown): string[] | undefined {
   return strings;
 }
 
-function lastString(items: string[] | undefined): string | undefined {
-  return items === undefined ? undefined : items.at(-1);
+function lastNonEmptyString(items: string[] | undefined): string | undefined {
+  if (items === undefined) return undefined;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i].trim().length > 0) return items[i];
+  }
+  return undefined;
 }
 
 function deriveLlmOutputKind(
@@ -237,7 +236,7 @@ function deriveLlmOutputKind(
   toolCallsCount: number,
   lastAssistant: UnknownRecord | undefined,
 ): string {
-  if (toolCallsCount > 0 || stopReason === "toolUse") {
+  if (toolCallsCount > 0 || stopReason === "toolUse" || stopReason === "tool_use" || stopReason === "tool_calls") {
     return "tool_use";
   }
   if (stopReason === "error") {
@@ -297,6 +296,8 @@ function toolCallSummary(value: unknown): UnknownRecord | undefined {
     record.tool_call_id,
     record.toolUseId,
     record.tool_use_id,
+    record.callId,
+    record.call_id,
     record.id,
   );
   const toolName = firstString(
@@ -307,6 +308,7 @@ function toolCallSummary(value: unknown): UnknownRecord | undefined {
   );
   const parameters =
     parseToolArguments(functionRecord?.arguments) ??
+    parseToolArguments(record.arguments) ??
     record.parameters ??
     record.params ??
     record.args ??
@@ -327,10 +329,10 @@ function isToolCallRecord(record: UnknownRecord): boolean {
   const type = firstString(record.type, record.kind);
   if (type === undefined) {
     return Boolean(
-      record.function !== undefined ||
-      record.toolName !== undefined ||
-      record.tool_name !== undefined ||
-      record.name !== undefined,
+      asRecord(record.function) !== undefined ||
+      isNonEmptyString(record.toolName) ||
+      isNonEmptyString(record.tool_name) ||
+      isNonEmptyString(record.name),
     );
   }
   return [
@@ -345,9 +347,9 @@ function isToolCallRecord(record: UnknownRecord): boolean {
 }
 
 function parseToolArguments(value: unknown): unknown {
-  if (typeof value !== "string") {
-    return undefined;
-  }
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") return value;
+  if (!value.trim()) return undefined;
   try {
     return JSON.parse(value);
   } catch {

@@ -7,7 +7,7 @@
  */
 
 import { CommandExecutor, extractTiming } from "./commands.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { SnapshotStore, sortSnapshotsNewestFirst } from "./snapshot-store.js";
 import type {
   CheckpointResult,
   CleanupResult,
@@ -50,17 +50,22 @@ export function mapErrorToLLMMessage(stderr: string, context?: { id?: string }):
       'ws-ckpt cannot proceed because the symlink swap would break those processes. ' +
       'This is NOT retryable. The user must move affected processes out of the workspace.';
   }
-  if (stderr.includes('daemon is not running') || stderr.includes('daemon is starting up')) {
+  const lowered = stderr.toLowerCase();
+  if (lowered.includes('daemon is not running') || lowered.includes('daemon is starting up')) {
     return 'ws-ckpt daemon is not responding. Is it running?';
   }
-  if (stderr.includes('not found') && stderr.toLowerCase().includes('snapshot')) {
+  if (lowered.includes('not found') && lowered.includes('snapshot')) {
     return `Snapshot '${context?.id ?? 'unknown'}' not found. Use ws-ckpt-list to view available snapshots.`;
   }
-  if (stderr.includes('not found') && stderr.toLowerCase().includes('workspace')) {
+  if (lowered.includes('not found') && lowered.includes('workspace')) {
     return 'Workspace not found. Use ws-ckpt-init to initialize first.';
   }
   // Default: return original stderr cleaned of ANSI codes
   return stderr.replace(/\x1b\[[0-9;]*m/g, '').trim();
+}
+
+function isWorkspacePathSelector(workspace: string): boolean {
+  return workspace === "." || workspace === ".." || /[/\\]/.test(workspace);
 }
 
 /**
@@ -78,7 +83,6 @@ export class BtrfsManager {
   private workspacePath: string | null = null;
   private targetWorkspacePath: string | null = null;
   private workspaceGeneration = 0;
-  private cacheRevision = 0;
 
   /**
    * Create a new BtrfsManager.
@@ -187,7 +191,6 @@ export class BtrfsManager {
       };
       if (generation === this.workspaceGeneration) {
         this.store.add(info);
-        ++this.cacheRevision;
       }
 
       return {
@@ -267,7 +270,7 @@ export class BtrfsManager {
     }
 
     const generation = this.workspaceGeneration;
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     try {
       const output = await this.executor.list(this.workspacePath, "json");
       if (generation !== this.workspaceGeneration) {
@@ -281,11 +284,11 @@ export class BtrfsManager {
       }
 
       const parsed = this.parseSnapshotList(output.stdout);
-      if (cacheRevision === this.cacheRevision) {
+      if (cacheRevision === this.store.revision) {
         this.replaceSnapshotCache(parsed);
         return this.store.getAll();
       }
-      return parsed;
+      return sortSnapshotsNewestFirst(parsed);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[ws-ckpt] List error: ${message}`);
@@ -406,9 +409,14 @@ export class BtrfsManager {
       // Refresh cache after cleanup
       await this.refreshSnapshotCache(workspacePath, generation);
 
+      const cleanStdout = output.stdout.replace(/\x1b\[[0-9;]*m/g, "");
+      const countMatch = cleanStdout.match(/Cleaned up (\d+) snapshot(?:\(s\)|s\b|\b)/i);
+      const parsedCount = countMatch ? Number(countMatch[1]) : 0;
+      const removedCount = Number.isSafeInteger(parsedCount) ? parsedCount : 0;
+
       return {
         success: true,
-        removedCount: 0, // Exact count would come from CLI output parsing
+        removedCount,
         remainingCount: generation === this.workspaceGeneration ? this.store.count : 0,
         message: output.stdout || `Cleanup completed, keeping ${keepCount} snapshots`,
       };
@@ -460,6 +468,10 @@ export class BtrfsManager {
       const status = await this.executor.status(workspacePath);
       if (generation !== this.workspaceGeneration) return false;
       if (status.exitCode === 0) return this.activateWorkspace(workspacePath, generation);
+      if (!isWorkspacePathSelector(workspacePath)) {
+        console.error(`[ws-ckpt] Workspace ID is not registered or unavailable: ${workspacePath}`);
+        return false;
+      }
     }
 
     const output = await this.executor.init(workspacePath);
@@ -474,27 +486,26 @@ export class BtrfsManager {
   }
 
   private async activateWorkspace(workspacePath: string, generation: number): Promise<boolean> {
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     const snapshots = await this.fetchSnapshotCache(workspacePath);
     if (generation !== this.workspaceGeneration) return false;
     this.workspacePath = workspacePath;
     // Preserve newer cache updates from overlapping same-workspace operations.
-    if (snapshots && cacheRevision === this.cacheRevision) this.replaceSnapshotCache(snapshots);
+    if (snapshots && cacheRevision === this.store.revision) this.replaceSnapshotCache(snapshots);
     return true;
   }
 
   private async refreshSnapshotCache(workspacePath: string, generation: number): Promise<void> {
     if (generation !== this.workspaceGeneration) return;
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     const snapshots = await this.fetchSnapshotCache(workspacePath);
-    if (snapshots && generation === this.workspaceGeneration && cacheRevision === this.cacheRevision) {
+    if (snapshots && generation === this.workspaceGeneration && cacheRevision === this.store.revision) {
       this.replaceSnapshotCache(snapshots);
     }
   }
 
   private replaceSnapshotCache(snapshots: SnapshotInfo[]): void {
     this.store.setAll(snapshots);
-    ++this.cacheRevision;
   }
 
   private async fetchSnapshotCache(workspacePath: string): Promise<SnapshotInfo[] | undefined> {

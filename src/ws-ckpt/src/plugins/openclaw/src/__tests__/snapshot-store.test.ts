@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { SnapshotStore } from "../snapshot-store.js";
+import { SnapshotStore, sortSnapshotsNewestFirst } from "../snapshot-store.js";
 import type { SnapshotInfo } from "../types.js";
 
 function snap(id: string, date: string): SnapshotInfo {
@@ -71,5 +71,38 @@ describe("SnapshotStore", () => {
     store.setAll(input);
     input.push(snap("b", "2024-02-01T00:00:00Z"));
     expect(store.count).toBe(1);
+  });
+
+  it("increments revision monotonically on add, setAll, and remove", () => {
+    const store = new SnapshotStore();
+    expect(store.revision).toBe(0);
+    store.add(snap("a", "2024-01-01T00:00:00Z"));
+    expect(store.revision).toBe(1);
+    store.add(snap("a", "2024-01-02T00:00:00Z"));
+    expect(store.revision).toBe(2);
+    store.setAll([snap("b", "2024-02-01T00:00:00Z")]);
+    expect(store.revision).toBe(3);
+    expect(store.remove("missing")).toBe(false);
+    expect(store.revision).toBe(4);
+    expect(store.remove("b")).toBe(true);
+    expect(store.revision).toBe(5);
+  });
+
+  it("sorts snapshots deterministically when createdAt contains invalid dates", () => {
+    const input = [
+      snap("old", "2024-01-01T00:00:00Z"),
+      snap("bad1", "not-a-date"),
+      snap("mid1", "2024-06-01T00:00:00Z"),
+      snap("bad2", ""),
+      snap("new", "2024-12-31T00:00:00Z"),
+      snap("mid2", "2024-06-01T00:00:00Z"),
+    ];
+    const sorted = sortSnapshotsNewestFirst(input);
+    expect(sorted.map((s) => s.snapshot)).toEqual(["new", "mid1", "mid2", "old", "bad1", "bad2"]);
+    expect(input[0].snapshot).toBe("old");
+
+    const store = new SnapshotStore();
+    store.setAll(input);
+    expect(store.getAll().map((s) => s.snapshot)).toEqual(["new", "mid1", "mid2", "old", "bad1", "bad2"]);
   });
 });

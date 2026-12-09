@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { cwdInsideWorkspace, cwdInsideWorkspaceReason, UNAVAILABLE_MSG, pluginState } from "../state.js";
+import { cwdInsideWorkspace, cwdInsideWorkspaceReason, workspaceRegistrationPath, beginWorkspaceSetup, UNAVAILABLE_MSG, pluginState } from "../state.js";
 import { handleCheckpoint } from "../handlers.js";
 
 describe("cwdInsideWorkspace", () => {
@@ -41,6 +41,12 @@ describe("cwdInsideWorkspace", () => {
     vi.spyOn(process, "cwd").mockReturnValue("/workspace");
     const r = cwdInsideWorkspace("/ws");
     expect(r.inside).toBe(false);
+  });
+
+  it("returns inside=false for empty or blank workspace paths", () => {
+    vi.spyOn(process, "cwd").mockReturnValue("/ws");
+    expect(cwdInsideWorkspace("")).toEqual({ inside: false, cwd: "" });
+    expect(cwdInsideWorkspace("   ")).toEqual({ inside: false, cwd: "" });
   });
 
   it("recognizes real directories behind a workspace symlink without matching siblings", () => {
@@ -113,5 +119,39 @@ describe("pluginState", () => {
     expect(pluginState).toHaveProperty("environmentReady");
     expect(pluginState).toHaveProperty("pluginApi");
     expect(pluginState).toHaveProperty("resolvedConfig");
+  });
+});
+
+describe("workspaceRegistrationPath", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("returns empty string for empty or blank workspace paths", () => {
+    expect(workspaceRegistrationPath("")).toBe("");
+    expect(workspaceRegistrationPath("   ")).toBe("");
+  });
+
+  it("falls back safely for unresolved relative paths whether cwd succeeds or throws", () => {
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue("/base");
+    expect(workspaceRegistrationPath("nonexistent-dir/ws")).toBe("/base/nonexistent-dir/ws");
+    cwd.mockImplementation(() => { throw new Error("ENOENT"); });
+    expect(workspaceRegistrationPath("nonexistent-dir/ws")).toBe("nonexistent-dir/ws");
+  });
+});
+
+describe("beginWorkspaceSetup", () => {
+  afterEach(() => { pluginState.workspaceSetup = null; });
+
+  it("does not let an older setup completion clobber a newer workspaceSetup", async () => {
+    const finishFirst = beginWorkspaceSetup("session");
+    const firstSetup = pluginState.workspaceSetup;
+    const finishSecond = beginWorkspaceSetup("config");
+    const secondSetup = pluginState.workspaceSetup;
+    expect(secondSetup).not.toBe(firstSetup);
+    finishFirst();
+    await firstSetup!.done;
+    expect(pluginState.workspaceSetup).toBe(secondSetup);
+    finishSecond();
+    await secondSetup!.done;
+    expect(pluginState.workspaceSetup).toBeNull();
   });
 });

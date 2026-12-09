@@ -160,6 +160,21 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("id");
   });
 
+  it.each([
+    ["malformed JSON", "{bad", "JSON"],
+    ["null JSON", "null", "object"],
+    ["array JSON", "[]", "object"],
+    ["blank id", JSON.stringify({ id: "   " }), "id"],
+    ["numeric id", JSON.stringify({ id: 123 }), "id"],
+    ["non-string message", JSON.stringify({ id: "s1", message: 42 }), "message"],
+    ["non-string workspace", JSON.stringify({ id: "s1", workspace: 42 }), "workspace"],
+  ])("handleCheckpoint rejects %s cleanly", async (_label, payload, expected) => {
+    const r = await handleCheckpoint(payload);
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(expected);
+    expect(mockManager.createCheckpoint).not.toHaveBeenCalled();
+  });
+
   it("handleCheckpoint success via manager", async () => {
     mockManager.createCheckpoint.mockResolvedValue({
       success: true,
@@ -577,6 +592,30 @@ describe("handlers — explicit workspace", () => {
     expect((await handleDelete("daily", "active-id")).isError).toBe(false);
     expect(remove).not.toHaveBeenCalled();
   });
+
+  it("handleDelete trims snapshot and treats blank workspace as default workspace", async () => {
+    const blankSnap = await handleDelete("   ", "/ws");
+    expect(blankSnap.isError).toBe(true);
+    expect(blankSnap.text).toContain("Usage:");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+
+    pluginState.resolvedConfig = { workspace: "/ws-new", autoCheckpoint: false };
+    const blocked = await handleDelete("snap1", "   ");
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toContain("Default workspace /ws-new is not ready");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+
+    pluginState.resolvedConfig = { workspace: "/ws", autoCheckpoint: false };
+    promisifiedMock.mockResolvedValueOnce({ stdout: "deleted", stderr: "" });
+    const okRes = await handleDelete(" snap1 ", "   ");
+    expect(okRes).toEqual({ text: "Snapshot snap1 deleted", isError: false });
+    expect(promisifiedMock).toHaveBeenCalledWith(
+      "ws-ckpt",
+      ["delete", "--workspace", "/ws", "--snapshot", "snap1", "--force"],
+      expect.any(Object),
+    );
+    expect(pluginState.manager!.getStore().remove).toHaveBeenCalledWith("snap1");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -778,6 +817,20 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
+  it("update maxSnapshotsNum trims unset and enforces u32 range", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    expect((await handleConfig("update", "maxSnapshotsNum", " unset ")).isError).toBe(false);
+    expect((await handleConfig("update", "maxSnapshotsNum", "4294967295")).isError).toBe(false);
+
+    promisifiedMock.mockClear();
+    for (const bad of ["4294967296", "99999999999999999999999"]) {
+      const r = await handleConfig("update", "maxSnapshotsNum", bad);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("4294967295");
+    }
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
   it("update maxSnapshotsDuration without value returns error", async () => {
     const r = await handleConfig("update", "maxSnapshotsDuration");
     expect(r.isError).toBe(true);
@@ -814,6 +867,28 @@ describe("handleConfig", () => {
     promisifiedMock.mockRejectedValue(err);
     const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
     expect(r.isError).toBe(true);
+  });
+
+  it("update maxSnapshotsDuration trims values and rejects bare numbers", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const unsetRes = await handleConfig("update", "maxSnapshotsDuration", " unset ");
+    expect(unsetRes.isError).toBe(false);
+    expect(unsetRes.text).toContain("unset");
+
+    const trimmedRes = await handleConfig("update", "maxSnapshotsDuration", " 7d ");
+    expect(trimmedRes.isError).toBe(false);
+    expect(promisifiedMock).toHaveBeenLastCalledWith(
+      "ws-ckpt",
+      ["config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7d"],
+      expect.any(Object),
+    );
+
+    promisifiedMock.mockClear();
+    for (const bad of ["", "   ", "7", "0", " 30 ", "+7"]) {
+      const r = await handleConfig("update", "maxSnapshotsDuration", bad);
+      expect(r.isError).toBe(true);
+    }
+    expect(promisifiedMock).not.toHaveBeenCalled();
   });
 
   it("set alias works like update", async () => {
@@ -871,6 +946,15 @@ describe("handleConfig", () => {
     const r = await handleConfig("view");
     expect(r.isError).toBe(false);
     expect(r.text).toContain("daemon unreachable");
+  });
+
+  it("view with daemon unreachable still renders local cronSchedules", async () => {
+    pluginState.resolvedConfig = { workspace: "/ws", autoCheckpoint: false, cronSchedules: ["0 * * * *"] };
+    promisifiedMock.mockRejectedValue(Object.assign(new Error("fail"), { code: 1, stdout: "", stderr: "daemon not running" }));
+    const r = await handleConfig("view");
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("daemon unreachable");
+    expect(r.text).toContain("0 * * * *");
   });
 
   it("view with unparseable daemon response", async () => {

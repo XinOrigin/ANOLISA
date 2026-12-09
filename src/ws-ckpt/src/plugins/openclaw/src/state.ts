@@ -46,9 +46,12 @@ export const pluginState = {
 export function beginWorkspaceSetup(source: "config" | "session"): () => void {
   let complete!: () => void;
   const done = new Promise<void>((resolve) => { complete = resolve; });
-  pluginState.workspaceSetup = { source, done };
+  const setup = { source, done };
+  pluginState.workspaceSetup = setup;
   return () => {
-    pluginState.workspaceSetup = null;
+    if (pluginState.workspaceSetup === setup) {
+      pluginState.workspaceSetup = null;
+    }
     complete();
   };
 }
@@ -121,6 +124,9 @@ export function cwdInsideWorkspaceReason(cwd: string, workspace: string): string
 }
 
 export function cwdInsideWorkspace(workspace: string): { inside: boolean; cwd: string } {
+  if (!workspace.trim()) {
+    return { inside: false, cwd: "" };
+  }
   let cwd: string;
   try {
     cwd = resolveExistingPath(process.cwd());
@@ -147,6 +153,7 @@ function resolveExistingPath(value: string): string {
 
 /** Resolve parent aliases without following the mutable workspace symlink. */
 export function workspaceRegistrationPath(workspace: string): string {
+  if (!workspace.trim()) return "";
   // Strip trailing separators and "." without collapsing ".." across a
   // parent symlink. The daemon uses the registration anchor, not its target.
   const spelling = workspace.replace(/(?:\/\.?)+$/, "") || "/";
@@ -157,6 +164,11 @@ export function workspaceRegistrationPath(workspace: string): string {
   } catch {
     // Preserve an unavailable registration's spelling rather than inventing
     // equivalence by cancelling unresolved ".." components.
-    return path.isAbsolute(spelling) ? spelling : process.cwd() + "/" + spelling;
+    if (path.isAbsolute(spelling)) return spelling;
+    try {
+      return `${process.cwd()}/${spelling}`;
+    } catch {
+      return spelling;
+    }
   }
 }

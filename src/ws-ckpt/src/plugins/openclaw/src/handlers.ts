@@ -40,9 +40,20 @@ async function workspaceCwdError(selector: string): Promise<string | undefined> 
   }
 }
 
+const MAX_SNAPSHOTS_NUM = 0xffff_ffff;
 const WORKSPACE_UPDATE_BUSY = "Workspace setup is in progress. Retry the workspace update after it finishes.";
 // Reserve config writes during validation without gating operations on the current binding.
 let workspaceUpdateInProgress = false;
+
+function appendCronSchedules(lines: string[], schedules?: string[]): void {
+  const list = schedules ?? [];
+  if (list.length > 0) {
+    lines.push("  cronSchedules:");
+    for (const expr of list) lines.push(`    - ${expr}`);
+  } else {
+    lines.push("  cronSchedules:  (disabled)");
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Handler functions
@@ -55,13 +66,40 @@ export async function handleCheckpoint(
     return { text: UNAVAILABLE_MSG, isError: true };
   }
   // pin is no longer exposed to plugin users (auto-cleanup disabled).
-  const args = argsStr ? JSON.parse(argsStr) : {};
-  const id = args.id;
+  let parsed: unknown = {};
+  if (argsStr) {
+    try {
+      parsed = JSON.parse(argsStr);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { text: `Invalid checkpoint arguments JSON: ${msg}`, isError: true };
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { text: "Invalid checkpoint arguments: expected a JSON object", isError: true };
+  }
+  const args = parsed as Record<string, unknown>;
+  const rawId = args.id;
+  if (rawId === undefined || rawId === null) {
+    return { text: "Missing required parameter: id", isError: true };
+  }
+  if (typeof rawId !== "string") {
+    return { text: "Invalid parameter: id must be a non-empty string", isError: true };
+  }
+  const id = rawId.trim();
   if (!id) {
     return { text: "Missing required parameter: id", isError: true };
   }
-  const message = args.message?.trim() || "manual checkpoint";
-  const explicitWs = (args.workspace as string | undefined)?.trim();
+  const rawMessage = args.message;
+  if (rawMessage !== undefined && typeof rawMessage !== "string") {
+    return { text: "Invalid parameter: message must be a string", isError: true };
+  }
+  const rawWorkspace = args.workspace;
+  if (rawWorkspace !== undefined && typeof rawWorkspace !== "string") {
+    return { text: "Invalid parameter: workspace must be a string", isError: true };
+  }
+  const message = rawMessage?.trim() || "manual checkpoint";
+  const explicitWs = rawWorkspace?.trim();
 
   // Explicit workspace bypasses the manager (and its workspace-bound cache),
   // mirroring the handleDelete pattern.
@@ -263,26 +301,28 @@ export async function handleDelete(
   if (!manager || !pluginState.environmentReady) {
     return { text: UNAVAILABLE_MSG, isError: true };
   }
-  if (!snapshot) {
+  const snapId = snapshot?.trim();
+  if (!snapId) {
     return {
       text: "Usage: ws-ckpt-delete <snapshot> [workspace]\n  snapshot: snapshot ID to delete (required)\n  workspace: workspace path (optional, defaults to current)",
       isError: true,
     };
   }
-  const ws = workspace || pluginState.resolvedConfig?.workspace;
+  const explicitWs = workspace?.trim();
+  const ws = explicitWs || pluginState.resolvedConfig?.workspace;
   if (!ws) {
     return { text: "No workspace path available", isError: true };
   }
-  if (!workspace) {
+  if (!explicitWs) {
     const workspaceError = defaultWorkspaceError();
     if (workspaceError) return { text: workspaceError, isError: true };
   }
   try {
     const executor = new CommandExecutor();
     const activeWorkspace = manager.getWorkspacePath();
-    const output = await executor.delete(snapshot, { workspace: ws, force: true });
+    const output = await executor.delete(snapId, { workspace: ws, force: true });
     if (output.exitCode !== 0) {
-      return { text: mapErrorToLLMMessage(output.stderr, { id: snapshot }), isError: true };
+      return { text: mapErrorToLLMMessage(output.stderr, { id: snapId }), isError: true };
     }
     if (activeWorkspace && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()) {
       try {
@@ -298,14 +338,14 @@ export async function handleDelete(
         if (
           matches && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()
         ) {
-          manager.getStore().remove(snapshot);
+          manager.getStore().remove(snapId);
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         console.warn(`[ws-ckpt] Snapshot deleted but cache update failed: ${msg}`);
       }
     }
-    return { text: `Snapshot ${snapshot} deleted${extractTiming(output.stdout)}`, isError: false };
+    return { text: `Snapshot ${snapId} deleted${extractTiming(output.stdout)}`, isError: false };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return { text: `Delete error: ${msg}`, isError: true };
@@ -387,6 +427,7 @@ export async function handleConfig(
       lines.push(`  maxSnapshotsNum: (daemon unreachable)`);
       lines.push(`  maxSnapshotsDuration: (daemon unreachable)`);
       lines.push(`  workspace: ${cfg.workspace}`);
+      appendCronSchedules(lines, cfg.cronSchedules);
       lines.push(`\n(could not query daemon: ${cfgResult.stderr.trim() || "no output"})`);
       return { text: lines.join("\n"), isError: false };
     }
@@ -410,13 +451,7 @@ export async function handleConfig(
         break;
     }
     lines.push(`  workspace: ${cfg.workspace}`);
-    const schedules = cfg.cronSchedules ?? [];
-    if (schedules.length > 0) {
-      lines.push("  cronSchedules:");
-      for (const expr of schedules) lines.push(`    - ${expr}`);
-    } else {
-      lines.push("  cronSchedules:  (disabled)");
-    }
+    appendCronSchedules(lines, cfg.cronSchedules);
     lines.push("\nNote: maxSnapshotsNum / maxSnapshotsDuration are this workspace's effective auto-cleanup policy (per-ws override on top of the daemon default).");
     if (parsed.kind === "parse-error") {
       lines.push(`\n(daemon response did not match expected schema: ${parsed.reason})`);
@@ -441,8 +476,9 @@ export async function handleConfig(
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
+      const trimmed = value.trim();
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (trimmed === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -454,11 +490,13 @@ export async function handleConfig(
       // --- set path ---
       // parseInt("20abc") returns 20 (silent truncation); reject anything that
       // isn't a clean positive-integer literal so we match hermes's int(value).
-      const trimmed = value.trim();
       if (!/^[1-9]\d*$/.test(trimmed)) {
         return { text: "maxSnapshotsNum must be a positive integer", isError: true };
       }
       const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num > MAX_SNAPSHOTS_NUM) {
+        return { text: `maxSnapshotsNum must be a positive integer <= ${MAX_SNAPSHOTS_NUM}`, isError: true };
+      }
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
       if (result.exitCode !== 0) {
@@ -472,8 +510,9 @@ export async function handleConfig(
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
+      const trimmed = value.trim();
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (trimmed === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -482,13 +521,21 @@ export async function handleConfig(
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
 
+      // Reject empty or bare numeric values: the CLI parses plain integers as Count(n).
+      if (!trimmed || /^\+?\d+$/.test(trimmed)) {
+        return {
+          text: 'maxSnapshotsDuration must be a duration string with a unit (e.g. "7d", "24h"), not a bare number',
+          isError: true,
+        };
+      }
+
       // --- set path ---
       const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
+      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: trimmed });
       if (result.exitCode !== 0) {
         return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
       }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${value} (auto-cleanup enabled, keep ${value})`, isError: false };
+      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${trimmed} (auto-cleanup enabled, keep ${trimmed})`, isError: false };
     }
 
     if (key === "autoCheckpoint") {

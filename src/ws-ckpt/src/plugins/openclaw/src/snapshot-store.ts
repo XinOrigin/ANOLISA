@@ -8,6 +8,21 @@
 
 import type { SnapshotInfo } from "./types.js";
 
+function parseTimestamp(createdAt: string): number {
+  const ms = Date.parse(createdAt);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/** Return a shallow copy sorted newest-first; invalid timestamps sort last. */
+export function sortSnapshotsNewestFirst(snapshots: readonly SnapshotInfo[]): SnapshotInfo[] {
+  return [...snapshots].sort((a, b) => {
+    const aMs = parseTimestamp(a.createdAt);
+    const bMs = parseTimestamp(b.createdAt);
+    if (aMs === bMs) return 0;
+    return aMs > bMs ? -1 : 1;
+  });
+}
+
 /**
  * In-memory snapshot store.
  *
@@ -17,6 +32,12 @@ import type { SnapshotInfo } from "./types.js";
  */
 export class SnapshotStore {
   private snapshots: SnapshotInfo[] = [];
+  private _revision = 0;
+
+  /** Monotonic mutation counter incremented on every store write. */
+  public get revision(): number {
+    return this._revision;
+  }
 
   /**
    * Replace the entire snapshot list (e.g. after a `list` command).
@@ -25,15 +46,14 @@ export class SnapshotStore {
    */
   public setAll(snapshots: SnapshotInfo[]): void {
     this.snapshots = [...snapshots];
+    ++this._revision;
   }
 
   /**
    * Return all cached snapshots, sorted newest-first by createdAt.
    */
   public getAll(): SnapshotInfo[] {
-    return [...this.snapshots].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
+    return sortSnapshotsNewestFirst(this.snapshots);
   }
 
   /**
@@ -49,6 +69,7 @@ export class SnapshotStore {
     } else {
       this.snapshots.push(snapshot);
     }
+    ++this._revision;
   }
 
   /**
@@ -58,6 +79,8 @@ export class SnapshotStore {
    * @returns `true` if found and removed, `false` otherwise.
    */
   public remove(snapshotId: string): boolean {
+    // Advance revision even on a cache miss so an in-flight list cannot resurrect a deleted snapshot.
+    ++this._revision;
     const idx = this.snapshots.findIndex((s) => s.snapshot === snapshotId);
     if (idx >= 0) {
       this.snapshots.splice(idx, 1);

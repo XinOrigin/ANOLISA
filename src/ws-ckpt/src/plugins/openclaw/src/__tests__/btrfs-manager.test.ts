@@ -75,6 +75,13 @@ describe("mapErrorToLLMMessage", () => {
     const msg = mapErrorToLLMMessage("\x1b[31mred error\x1b[0m");
     expect(msg).toBe("red error");
   });
+
+  it("matches real CLI daemon and not-found stderr case-insensitively", () => {
+    expect(mapErrorToLLMMessage("\x1b[31m✗ Daemon is not running.\x1b[0m")).toContain("not responding");
+    expect(mapErrorToLLMMessage("\x1b[33m⚠ Daemon is starting up. Please retry in a few seconds.\x1b[0m")).toContain("not responding");
+    expect(mapErrorToLLMMessage("Snapshot NOT FOUND", { id: "s1" })).toContain("Snapshot 's1' not found");
+    expect(mapErrorToLLMMessage("WORKSPACE NOT FOUND")).toContain("Workspace not found");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -878,5 +885,72 @@ describe("BtrfsManager with mocked executor", () => {
     finishCleanup(ok());
     expect((await cl).success).toBe(true);
     expect(mgr4.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+  });
+
+  it("does not resurrect a deleted snapshot on revision mismatch and still returns newest-first", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishList!: (output: CommandOutput) => void;
+    const oldestFirst = ok(JSON.stringify([
+      { snapshot: "old", created_at: "2024-01-01T00:00:00Z" },
+      { snapshot: "new", created_at: "2024-12-31T00:00:00Z" },
+    ]));
+    exec.status = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(oldestFirst)
+      .mockReturnValueOnce(new Promise<CommandOutput>((r) => { finishList = r; }));
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    const listing = mgr.listCheckpoints();
+    expect(mgr.getStore().remove("old")).toBe(true);
+    finishList(oldestFirst);
+    expect((await listing).map((item) => item.snapshot)).toEqual(["new", "old"]);
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+  });
+
+  it("does not resurrect a snapshot removed while ensureWorkspace is refreshing cache", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishRefresh!: (output: CommandOutput) => void;
+    const initial = ok(JSON.stringify([
+      { snapshot: "old", created_at: "2024-01-01T00:00:00Z" },
+      { snapshot: "keep", created_at: "2024-06-01T00:00:00Z" },
+    ]));
+    exec.status = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(new Promise<CommandOutput>((r) => { finishRefresh = r; }));
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    const refresh = mgr.ensureWorkspace("/ws");
+    await Promise.resolve();
+    expect(exec.list).toHaveBeenCalledTimes(2);
+    expect(mgr.getStore().remove("old")).toBe(true);
+    finishRefresh(initial);
+    expect(await refresh).toBe(true);
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["keep"]);
+  });
+
+  it("parses ANSI cleanup output for removedCount and falls back to 0", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+    exec.cleanup = vi.fn()
+      .mockResolvedValueOnce(ok("\x1b[32m✓ Cleaned up 3 snapshot(s):\x1b[0m\n  - s1\n  - s2\n  - s3\n"))
+      .mockResolvedValueOnce(ok("\x1b[32m✓ No snapshots needed cleanup.\x1b[0m"));
+    expect((await mgr.cleanup(2)).removedCount).toBe(3);
+    expect((await mgr.cleanup(2)).removedCount).toBe(0);
+  });
+
+  it("ensureWorkspace does not fall back to init for bare workspace IDs", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(fail("Workspace not found"));
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    expect(await mgr.ensureWorkspace("ws-bare-id")).toBe(false);
+    expect(exec.init).not.toHaveBeenCalled();
+    expect(await mgr.ensureWorkspace("./relative-ws")).toBe(true);
+    expect(exec.init).toHaveBeenCalledWith("./relative-ws");
   });
 });

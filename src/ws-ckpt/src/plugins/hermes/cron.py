@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 from typing import List, Optional
 
 _LOCK_PATH = os.path.join(tempfile.gettempdir(), "ws-ckpt-cron.lock")
+_LOCK_WAIT_MS = 5000
+_LOCK_POLL_MS = 50
+_LOCK_STALE_SECONDS = 60.0
+_LOCK_MAX_IMMEDIATE_RETRIES = 2
 
 _CRON_RE = re.compile(r"^\S+(?:[ \t]+\S+){4}$")
 _CRON_UNSAFE_SCHEDULE_CHARS = ("\n", "\r", "%")
@@ -138,19 +146,117 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
     return result, None
 
 
+def _reclaim_legacy_lock_file(lock_path: str) -> str:
+    """Remove an unheld regular lock file left by an older Hermes revision."""
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return "removed"
+    except IsADirectoryError:
+        return "busy"
+    except OSError:
+        return "fatal"
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            return "busy" if stat.S_ISDIR(fd_stat.st_mode) else "fatal"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            busy = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+            return "busy" if isinstance(exc, BlockingIOError) or exc.errno in busy else "fatal"
+        try:
+            cur = os.lstat(lock_path)
+            if (cur.st_dev, cur.st_ino) != (fd_stat.st_dev, fd_stat.st_ino):
+                return "busy" if stat.S_ISDIR(cur.st_mode) or stat.S_ISREG(cur.st_mode) else "fatal"
+            os.unlink(lock_path)
+            return "removed"
+        except FileNotFoundError:
+            return "removed"
+        except OSError:
+            return "fatal"
+    finally:
+        os.close(fd)
+
+
+def _reclaim_stale_lock_dir(lock_path: str, now: float) -> str:
+    """Safely remove an abandoned lock directory using a serialized reclaim guard."""
+    reclaim_path = f"{lock_path}.reclaim"
+    try:
+        os.mkdir(reclaim_path, 0o700)
+    except FileExistsError:
+        try:
+            st = os.lstat(reclaim_path)
+            if not stat.S_ISDIR(st.st_mode):
+                return "fatal"
+            if now - st.st_mtime >= _LOCK_STALE_SECONDS:
+                os.rmdir(reclaim_path)
+            return "busy"
+        except FileNotFoundError:
+            return "busy"
+        except OSError:
+            return "fatal"
+    except OSError:
+        return "fatal"
+    try:
+        cur = os.lstat(lock_path)
+        if not stat.S_ISDIR(cur.st_mode) or time.time() - cur.st_mtime < _LOCK_STALE_SECONDS:
+            return "busy"
+        os.rmdir(lock_path)
+        return "removed"
+    except FileNotFoundError:
+        return "removed"
+    except OSError:
+        return "fatal"
+    finally:
+        with contextlib.suppress(OSError):
+            os.rmdir(reclaim_path)
+
+
 class CrontabManager:
     """Manage crontab entries for ws-ckpt scheduled snapshots."""
 
     @staticmethod
     def _with_lock(fn):
-        """Execute fn while holding an exclusive flock to prevent TOCTOU races."""
-        fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        """Execute fn while holding the shared cross-plugin directory lock."""
+        lock_path = _LOCK_PATH
+        waited_ms = 0
+        immediate_retries = 0
+        while True:
+            try:
+                os.mkdir(lock_path, 0o700)
+                break
+            except FileExistsError:
+                try:
+                    entry_stat = os.lstat(lock_path)
+                except FileNotFoundError:
+                    reclaim = "removed"
+                except OSError:
+                    return False
+                else:
+                    if stat.S_ISREG(entry_stat.st_mode):
+                        reclaim = _reclaim_legacy_lock_file(lock_path)
+                    elif stat.S_ISDIR(entry_stat.st_mode):
+                        now = time.time()
+                        reclaim = _reclaim_stale_lock_dir(lock_path, now) if now - entry_stat.st_mtime >= _LOCK_STALE_SECONDS else "busy"
+                    else:
+                        return False
+                if reclaim == "fatal":
+                    return False
+                if reclaim == "removed" and immediate_retries < _LOCK_MAX_IMMEDIATE_RETRIES:
+                    immediate_retries += 1
+                    continue
+                if waited_ms >= _LOCK_WAIT_MS:
+                    return False
+                time.sleep(_LOCK_POLL_MS / 1000.0)
+                waited_ms += _LOCK_POLL_MS
+            except OSError:
+                return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
             return fn()
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.rmdir(lock_path)
 
     @staticmethod
     def sync(workspace: str, schedules: List[str]) -> bool:

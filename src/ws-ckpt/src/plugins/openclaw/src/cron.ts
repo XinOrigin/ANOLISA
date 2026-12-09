@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdirSync, rmdirSync, statSync } from "fs";
+import { accessSync, constants, lstatSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, isAbsolute, join } from "path";
 import { runCrontab } from "./commands.js";
@@ -10,6 +10,10 @@ const UNSAFE_SCHEDULE_RE = /[\n\r%]/;
 // escaped reliably; such workspaces are rejected instead.
 const UNSAFE_WORKSPACE_RE = /\\%/;
 const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
+const LOCK_WAIT_MS = 5000;
+const LOCK_POLL_MS = 50;
+const LOCK_STALE_MS = 60_000;
+const LOCK_MAX_IMMEDIATE_RETRIES = 2;
 const SYNC_RETRIES = 3;
 
 export function validateCronExpr(expr: string): boolean {
@@ -59,25 +63,89 @@ function buildCronLine(workspace: string, schedule: string, binary: string): str
   return `${schedule} ${shellQuote(binary)} ${snapshotArgs(workspace, "-s")}`;
 }
 
+type ReclaimResult = "removed" | "busy" | "fatal";
+
+function reclaimLegacyLockFile(lockPath: string): ReclaimResult {
+  try {
+    unlinkSync(lockPath);
+    return "removed";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return "removed";
+    if (code === "EISDIR") return "busy";
+    // macOS/BSD return EPERM when unlink targets a directory created concurrently.
+    if (code === "EPERM") {
+      try {
+        if (lstatSync(lockPath).isDirectory()) return "busy";
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code === "ENOENT") return "removed";
+      }
+    }
+    return "fatal";
+  }
+}
+
+function reclaimStaleLockDir(lockPath: string, now: number): ReclaimResult {
+  const reclaimDir = `${lockPath}.reclaim`;
+  try {
+    mkdirSync(reclaimDir, 0o700);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return "fatal";
+    try {
+      const st = lstatSync(reclaimDir);
+      if (!st.isDirectory()) return "fatal";
+      if (now - st.mtimeMs >= LOCK_STALE_MS) rmdirSync(reclaimDir);
+      return "busy";
+    } catch (statError) {
+      return (statError as NodeJS.ErrnoException).code === "ENOENT" ? "busy" : "fatal";
+    }
+  }
+  try {
+    const cur = lstatSync(lockPath);
+    if (!cur.isDirectory() || Date.now() - cur.mtimeMs < LOCK_STALE_MS) return "busy";
+    rmdirSync(lockPath);
+    return "removed";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "removed" : "fatal";
+  } finally {
+    try { rmdirSync(reclaimDir); } catch { /* already removed */ }
+  }
+}
+
 async function withLock(fn: () => Promise<boolean>): Promise<boolean> {
-  const maxWait = 5000;
-  const interval = 50;
   let waited = 0;
+  let immediateRetries = 0;
   let acquired = false;
   while (!acquired) {
     try {
-      mkdirSync(LOCK_DIR);
+      mkdirSync(LOCK_DIR, 0o700);
       acquired = true;
     } catch (error) {
       // A read-modify-write without ownership can overwrite another caller.
-      if (
-        (error as NodeJS.ErrnoException).code !== "EEXIST" ||
-        waited >= maxWait
-      ) {
-        return false;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      let reclaim: ReclaimResult;
+      try {
+        const st = lstatSync(LOCK_DIR);
+        if (st.isFile()) {
+          reclaim = reclaimLegacyLockFile(LOCK_DIR);
+        } else if (st.isDirectory()) {
+          const now = Date.now();
+          reclaim = now - st.mtimeMs >= LOCK_STALE_MS ? reclaimStaleLockDir(LOCK_DIR, now) : "busy";
+        } else {
+          return false;
+        }
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code !== "ENOENT") return false;
+        reclaim = "removed";
       }
-      await new Promise((r) => setTimeout(r, interval));
-      waited += interval;
+      if (reclaim === "fatal") return false;
+      if (reclaim === "removed" && immediateRetries < LOCK_MAX_IMMEDIATE_RETRIES) {
+        immediateRetries += 1;
+        continue;
+      }
+      if (waited >= LOCK_WAIT_MS) return false;
+      await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
+      waited += LOCK_POLL_MS;
     }
   }
   try {

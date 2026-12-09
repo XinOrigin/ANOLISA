@@ -5,6 +5,8 @@ import { resolve } from "path";
 vi.mock("fs", () => ({
   mkdirSync: vi.fn(),
   rmdirSync: vi.fn(),
+  lstatSync: vi.fn(),
+  unlinkSync: vi.fn(),
   accessSync: vi.fn(),
   statSync: vi.fn(),
   constants: { X_OK: 1 },
@@ -14,7 +16,7 @@ vi.mock("../commands.js", () => ({
   runCrontab: vi.fn(),
 }));
 
-import { accessSync, statSync, mkdirSync, rmdirSync } from "fs";
+import { accessSync, lstatSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
   validateCronExpr,
@@ -24,6 +26,9 @@ import {
 
 const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
 const mockMkdirSync = mkdirSync as ReturnType<typeof vi.fn>;
+const mockRmdirSync = rmdirSync as ReturnType<typeof vi.fn>;
+const mockLstatSync = lstatSync as ReturnType<typeof vi.fn>;
+const mockUnlinkSync = unlinkSync as ReturnType<typeof vi.fn>;
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
 
@@ -31,6 +36,13 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("PATH", "/usr/bin:/bin");
   mockMkdirSync.mockImplementation(() => undefined);
+  mockRmdirSync.mockImplementation(() => undefined);
+  mockLstatSync.mockImplementation(() => ({
+    isDirectory: () => true,
+    isFile: () => false,
+    mtimeMs: Date.now(),
+  }));
+  mockUnlinkSync.mockImplementation(() => undefined);
   mockAccessSync.mockImplementation(() => undefined);
   mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
 });
@@ -555,8 +567,6 @@ describe("cron line-break guard", () => {
 // withLock ownership (appended)
 // ---------------------------------------------------------------------------
 
-const mockRmdirSync = rmdirSync as ReturnType<typeof vi.fn>;
-
 describe("withLock ownership", () => {
   it("the owner removes the lock after the operation", async () => {
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
@@ -641,5 +651,104 @@ describe("withLock recovery", () => {
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     await expect(CrontabManager.syncWithRetry("/ws", [])).resolves.toBe(true);
     expect(mockRmdirSync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("cross-plugin lock unification", () => {
+  const errnoErr = (code: string) => Object.assign(new Error(code), { code });
+  const statEntry = (kind: "dir" | "file" | "symlink", ageMs = 0) => ({
+    isDirectory: () => kind === "dir",
+    isFile: () => kind === "file",
+    mtimeMs: Date.now() - ageMs,
+  });
+  beforeEach(() => { mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }); });
+
+  it("reclaims legacy Hermes regular file and handles unlink races", async () => {
+    mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+    mockLstatSync.mockReturnValueOnce(statEntry("file"));
+    expect(await CrontabManager.sync("/ws", [])).toBe(true);
+    expect(mockUnlinkSync).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    try {
+      for (const scenario of ["ENOENT", "EISDIR", "EPERM-dir"] as const) {
+        mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+        mockLstatSync.mockReturnValueOnce(statEntry("file"));
+        mockUnlinkSync.mockImplementationOnce(() => {
+          throw errnoErr(scenario === "EPERM-dir" ? "EPERM" : scenario);
+        });
+        if (scenario === "EPERM-dir") mockLstatSync.mockReturnValueOnce(statEntry("dir"));
+        const pending = CrontabManager.sync("/ws", []);
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await pending).toBe(true);
+      }
+    } finally { vi.useRealTimers(); }
+    for (const code of ["EPERM", "EACCES"] as const) {
+      mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+      mockLstatSync.mockReturnValue(statEntry("file"));
+      mockUnlinkSync.mockImplementationOnce(() => { throw errnoErr(code); });
+      expect(await CrontabManager.sync("/ws", [])).toBe(false);
+    }
+  });
+
+  it("reclaims stale dir + .reclaim guard and preserves refreshed locks", async () => {
+    vi.useFakeTimers();
+    try {
+      let staleLock = true, staleReclaim = true;
+      mockMkdirSync.mockImplementation((p: string) => {
+        if (p.endsWith(".reclaim") ? staleReclaim : staleLock) throw errnoErr("EEXIST");
+      });
+      mockLstatSync.mockImplementation(() => statEntry("dir", 120_000));
+      mockRmdirSync.mockImplementation((p: string) => {
+        if (p.endsWith(".reclaim")) staleReclaim = false; else staleLock = false;
+      });
+      const recovered = CrontabManager.sync("/ws", []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await recovered).toBe(true);
+      expect(staleLock || staleReclaim).toBe(false);
+
+      mockRmdirSync.mockClear().mockImplementation(() => undefined);
+      let refreshed = false;
+      mockMkdirSync.mockImplementation((p: string) => {
+        if (p.endsWith(".reclaim")) { refreshed = true; return; }
+        throw errnoErr("EEXIST");
+      });
+      mockLstatSync.mockImplementation(() => statEntry("dir", refreshed ? 0 : 120_000));
+      const preserved = CrontabManager.sync("/ws", []);
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(await preserved).toBe(false);
+      expect(mockRmdirSync).toHaveBeenCalledTimes(1);
+      expect(String(mockRmdirSync.mock.calls[0][0]).endsWith(".reclaim")).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("fails closed on symlink, lstat error, non-empty stale dir, and bounded legacy loops", async () => {
+    mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+    mockLstatSync.mockReturnValueOnce(statEntry("symlink"));
+    expect(await CrontabManager.sync("/ws", [])).toBe(false);
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+
+    mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+    mockLstatSync.mockImplementationOnce(() => { throw errnoErr("ENOENT"); });
+    expect(await CrontabManager.sync("/ws", [])).toBe(true);
+
+    mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+    mockLstatSync.mockImplementationOnce(() => { throw errnoErr("EACCES"); });
+    expect(await CrontabManager.sync("/ws", [])).toBe(false);
+
+    mockMkdirSync.mockImplementationOnce(() => { throw errnoErr("EEXIST"); });
+    mockLstatSync.mockReturnValue(statEntry("dir", 120_000));
+    mockRmdirSync.mockImplementation((p: string) => { if (!p.endsWith(".reclaim")) throw errnoErr("ENOTEMPTY"); });
+    expect(await CrontabManager.sync("/ws", [])).toBe(false);
+    expect(mockRmdirSync.mock.calls.some((call) => String(call[0]).endsWith(".reclaim"))).toBe(true);
+
+    vi.useFakeTimers();
+    try {
+      mockMkdirSync.mockImplementation(() => { throw errnoErr("EEXIST"); });
+      mockLstatSync.mockImplementation(() => statEntry("file"));
+      mockUnlinkSync.mockImplementation(() => undefined);
+      const pending = CrontabManager.sync("/ws", []);
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(await pending).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 });

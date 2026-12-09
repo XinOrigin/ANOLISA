@@ -1,8 +1,12 @@
 """Tests for hermes cron module."""
 
+import fcntl
+import os
+import time
 import pytest
 from unittest.mock import MagicMock, patch, call
 
+import hermes.cron as hermes_cron
 from hermes.cron import (
     validate_cron_expr,
     parse_schedules_update,
@@ -263,12 +267,11 @@ class TestCrontabManagerSync:
             which.assert_not_called()
             write.assert_called_once_with(["# keep"])
 
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
-    def test_replaces_old_entries(self, mock_read, mock_write, _flock, _open, _close):
+    def test_replaces_old_entries(self, mock_read, mock_write, _mkdir, _rmdir):
         old_line = _build_cron_line("/ws", "0 * * * *", "/usr/bin/ws-ckpt")
         mock_read.return_value = ["# comment", old_line]
         result = CrontabManager.sync("/ws", ["5 4 * * *"])
@@ -278,21 +281,19 @@ class TestCrontabManagerSync:
         assert not any("0 * * * *" in l and "ws-ckpt" in l for l in written)
         assert "# comment" in written
 
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._read_crontab", return_value=None)
-    def test_read_failure(self, _read, _flock, _open, _close):
+    def test_read_failure(self, _read, _mkdir, _rmdir):
         assert CrontabManager.sync("/ws", ["0 * * * *"]) is False
 
 
 class TestCrontabManagerRemove:
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
-    def test_removes_entries(self, mock_read, mock_write, _flock, _open, _close):
+    def test_removes_entries(self, mock_read, mock_write, _mkdir, _rmdir):
         old_line = _build_cron_line("/ws", "0 * * * *", "/usr/bin/ws-ckpt")
         mock_read.return_value = [old_line, "other line"]
         CrontabManager.remove("/ws")
@@ -350,12 +351,8 @@ class TestMigrate:
 
 
 class TestListInstalled:
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
-    @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
-    def _sync_then_list(self, ws, schedules, mock_read, mock_write, *_):
+    def _sync_then_list(self, ws, schedules, mock_read):
         lines = [_build_cron_line(ws, s, "/usr/bin/ws-ckpt") for s in schedules]
         lines.append("# unrelated")
         mock_read.return_value = lines
@@ -380,13 +377,12 @@ class TestCronLineBreakGuard:
     """CrontabManager must fail closed before touching the crontab."""
 
     @pytest.mark.parametrize("line_break", ["\n", "\r"])
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
     def test_sync_fails_closed_on_newline_workspace(
-        self, mock_read, mock_write, _flock, _open, _close, line_break
+        self, mock_read, mock_write, _mkdir, _rmdir, line_break
     ):
         result = CrontabManager.sync(
             f"/tmp/legit{line_break}* * * * * touch /tmp/pwned", ["0 * * * *"]
@@ -396,13 +392,12 @@ class TestCronLineBreakGuard:
         mock_write.assert_not_called()
 
     @pytest.mark.parametrize("backslashes", [1, 2, 3])
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
     def test_sync_fails_closed_on_backslash_before_percent(
-        self, mock_read, mock_write, _flock, _open, _close, backslashes
+        self, mock_read, mock_write, _mkdir, _rmdir, backslashes
     ):
         # Cron pairs backslashes before %, so neither an odd nor an even run
         # can be escaped into the original path; refuse instead of reporting
@@ -442,15 +437,110 @@ class TestCronLineBreakGuard:
         assert installed == [unrelated]
 
     @pytest.mark.parametrize("bad_char", ["\n", "\r", "%"])
-    @patch("hermes.cron.os.close")
-    @patch("hermes.cron.os.open", return_value=99)
-    @patch("hermes.cron.fcntl.flock")
+    @patch("hermes.cron.os.rmdir")
+    @patch("hermes.cron.os.mkdir")
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
     def test_sync_fails_closed_on_unsafe_schedule_chars(
-        self, mock_read, mock_write, _flock, _open, _close, bad_char
+        self, mock_read, mock_write, _mkdir, _rmdir, bad_char
     ):
         result = CrontabManager.sync("/ws", [f"0 * * * *{bad_char}touch /tmp/pwn"])
         assert result is False
         mock_read.assert_not_called()
         mock_write.assert_not_called()
+
+
+class TestCrossPluginDirectoryLock:
+    """Shared directory lock interoperability with OpenClaw and legacy lock files."""
+
+    @pytest.fixture
+    def lock_path(self, tmp_path, monkeypatch):
+        path = tmp_path / "ws-ckpt-cron.lock"
+        monkeypatch.setattr(hermes_cron, "_LOCK_PATH", str(path))
+        monkeypatch.setattr(hermes_cron, "_read_crontab", lambda: [])
+        monkeypatch.setattr(hermes_cron, "_write_crontab", lambda _lines: True)
+        return path
+
+    def test_acquires_directory_lock_and_releases_on_error(self, lock_path):
+        seen = []
+        assert CrontabManager._with_lock(
+            lambda: seen.append((lock_path.is_dir(), os.stat(lock_path).st_mode & 0o777)) or True
+        ) is True
+        assert seen == [(True, 0o700)] and not lock_path.exists()
+        with pytest.raises(RuntimeError, match="boom"):
+            CrontabManager._with_lock(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert not lock_path.exists()
+
+    def test_waits_for_active_directory_lock_without_eisdir_or_eviction(self, lock_path, monkeypatch):
+        lock_path.mkdir(mode=0o700)
+        sleeps = []
+        monkeypatch.setattr(hermes_cron.time, "sleep", lambda d: (sleeps.append(d), lock_path.rmdir() if len(sleeps) == 2 else None))
+        assert CrontabManager.sync("/ws", []) is True and len(sleeps) == 2 and not lock_path.exists()
+        lock_path.mkdir(mode=0o700)
+        monkeypatch.setattr(hermes_cron.time, "sleep", lambda _d: None)
+        with patch("hermes.cron._read_crontab") as read_mock:
+            assert CrontabManager.sync("/ws", []) is False
+            read_mock.assert_not_called()
+        assert lock_path.is_dir()
+
+    def test_reclaims_stale_dir_and_preserves_refreshed_lock(self, lock_path, monkeypatch):
+        reclaim = lock_path.with_name(f"{lock_path.name}.reclaim")
+        monkeypatch.setattr(hermes_cron.time, "sleep", lambda _d: None)
+        old = time.time() - 120.0
+        for p in (lock_path, reclaim):
+            p.mkdir(mode=0o700)
+            os.utime(p, (old, old))
+        assert CrontabManager.sync("/ws", []) is True and not lock_path.exists() and not reclaim.exists()
+        lock_path.mkdir(mode=0o700)
+        os.utime(lock_path, (old, old))
+        real_mkdir = os.mkdir
+
+        def refresh(path, mode=0o777):
+            real_mkdir(path, mode)
+            if path == str(reclaim):
+                now = time.time()
+                os.utime(lock_path, (now, now))
+
+        monkeypatch.setattr(hermes_cron.os, "mkdir", refresh)
+        assert CrontabManager._with_lock(lambda: True) is False and lock_path.is_dir() and not reclaim.exists()
+
+    def test_migrates_legacy_file_and_waits_on_active_legacy_flock(self, lock_path, monkeypatch):
+        lock_path.write_text("")
+        sleeps = []
+        monkeypatch.setattr(hermes_cron.time, "sleep", sleeps.append)
+        assert CrontabManager.sync("/ws", []) is True and sleeps == [] and not lock_path.exists()
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        closed = False
+
+        def release(delay):
+            nonlocal closed
+            sleeps.append(delay)
+            if len(sleeps) == 2 and not closed:
+                os.close(fd)
+                closed = True
+
+        monkeypatch.setattr(hermes_cron.time, "sleep", release)
+        try:
+            assert CrontabManager.sync("/ws", []) is True
+        finally:
+            if not closed:
+                os.close(fd)
+        assert len(sleeps) == 2 and not lock_path.exists()
+
+    def test_fails_closed_on_symlink_nonempty_stale_dir_and_mkdir_error(self, lock_path, monkeypatch):
+        target = lock_path.with_name("victim")
+        target.write_text("keep")
+        lock_path.symlink_to(target)
+        assert CrontabManager._with_lock(lambda: True) is False and lock_path.is_symlink() and target.read_text() == "keep"
+        lock_path.unlink()
+        lock_path.mkdir(mode=0o700)
+        (lock_path / "unexpected").write_text("keep")
+        old = time.time() - 120.0
+        os.utime(lock_path, (old, old))
+        assert CrontabManager._with_lock(lambda: True) is False and (lock_path / "unexpected").read_text() == "keep"
+        assert not lock_path.with_name(f"{lock_path.name}.reclaim").exists()
+        monkeypatch.setattr(hermes_cron.os, "mkdir", MagicMock(side_effect=PermissionError("denied")))
+        with patch("hermes.cron.os.rmdir") as rmdir_mock:
+            assert CrontabManager._with_lock(lambda: True) is False
+            rmdir_mock.assert_not_called()

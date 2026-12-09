@@ -13,8 +13,25 @@ vi.mock("child_process", () => {
   return { execFile: fn };
 });
 
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return {
+    ...actual,
+    mkdtempSync: vi.fn(actual.mkdtempSync),
+    writeFileSync: vi.fn(actual.writeFileSync),
+    unlinkSync: vi.fn(actual.unlinkSync),
+    rmdirSync: vi.fn(actual.rmdirSync),
+  };
+});
+
 import { execFile } from "child_process";
-import { CommandExecutor } from "../commands.js";
+import { existsSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "fs";
+import { CommandExecutor, runCrontab } from "../commands.js";
+
+const mockMkdtempSync = vi.mocked(mkdtempSync);
+const mockWriteFileSync = vi.mocked(writeFileSync);
+const mockUnlinkSync = vi.mocked(unlinkSync);
+const mockRmdirSync = vi.mocked(rmdirSync);
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -232,6 +249,54 @@ describe("CommandExecutor", () => {
       const r = await exec.init("/ws");
       expect(r.exitCode).toBe(1);
     });
+
+    it("falls back to err.message when stderr is empty string", async () => {
+      const err: any = new Error("spawn ws-ckpt ENOENT");
+      err.code = "ENOENT";
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("spawn ws-ckpt ENOENT");
+    });
+
+    it("falls back to err.message when stderr is whitespace-only", async () => {
+      const err: any = new Error("Command timed out");
+      err.code = null;
+      err.stdout = "";
+      err.stderr = "  \n\t  ";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("Command timed out");
+    });
+
+    it("falls back to Unknown command error when stderr and message are blank", async () => {
+      const err: any = new Error("   ");
+      err.code = 2;
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr).toBe("Unknown command error");
+    });
+
+    it("preserves non-empty stderr verbatim over err.message", async () => {
+      const err: any = new Error("Command failed: ws-ckpt");
+      err.code = 1;
+      err.stdout = "";
+      err.stderr = "  daemon error\n";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("  daemon error\n");
+    });
   });
 
   describe("rollback — numAncestors", () => {
@@ -270,9 +335,12 @@ describe("runCrontab", () => {
   // runCrontab uses execFile directly (not the CommandExecutor class),
   // but the same child_process mock applies.
 
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   it("runs crontab -l successfully", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "line1\n", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toBe("line1\n");
@@ -284,7 +352,6 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "permission denied";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain("permission denied");
@@ -295,16 +362,28 @@ describe("runCrontab", () => {
     err.code = "ENOENT";
     err.stderr = "not found";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-l"]);
     expect(r.exitCode).toBe(1);
   });
 
+  it("falls back to err.message when stderr is empty without input", async () => {
+    const err: any = new Error("spawn crontab ENOENT");
+    err.code = "ENOENT";
+    err.stdout = "";
+    err.stderr = "";
+    promisifiedMock.mockRejectedValue(err);
+    const r = await runCrontab(["-l"]);
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toBe("spawn crontab ENOENT");
+  });
+
   it("runs with input via temp file", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "", stderr: "" });
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
     expect(r.exitCode).toBe(0);
+    const createdDir = mockMkdtempSync.mock.results[0]?.value as string | undefined;
+    expect(createdDir).toBeTruthy();
+    expect(existsSync(createdDir!)).toBe(false);
   });
 
   it("handles error with input", async () => {
@@ -313,8 +392,58 @@ describe("runCrontab", () => {
     err.stdout = "";
     err.stderr = "error";
     promisifiedMock.mockRejectedValue(err);
-    const { runCrontab } = await import("../commands.js");
     const r = await runCrontab(["-"], { input: "line1\n" });
     expect(r.exitCode).toBe(1);
+    expect(r.stderr).toBe("error");
+  });
+
+  it("falls back to err.message when stderr is whitespace-only with input", async () => {
+    const err: any = new Error("crontab timed out");
+    err.code = null;
+    err.stdout = "";
+    err.stderr = " \n ";
+    promisifiedMock.mockRejectedValue(err);
+    const r = await runCrontab(["-"], { input: "line1\n" });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toBe("crontab timed out");
+    const createdDir = mockMkdtempSync.mock.results[0]?.value as string | undefined;
+    expect(createdDir).toBeTruthy();
+    expect(existsSync(createdDir!)).toBe(false);
+  });
+
+  it("returns structured error instead of throwing when mkdtempSync fails", async () => {
+    mockMkdtempSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error("EACCES: cannot create temp dir"), {
+        code: "EACCES",
+      });
+    });
+    const r = await runCrontab(["-"], { input: "line1\n" });
+    expect(r.exitCode).toBe(1);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("EACCES: cannot create temp dir");
+    expect(mockUnlinkSync).not.toHaveBeenCalled();
+    expect(mockRmdirSync).not.toHaveBeenCalled();
+  });
+
+  it("removes temp directory when writeFileSync fails before creating temp file", async () => {
+    mockWriteFileSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), {
+        code: "ENOSPC",
+      });
+    });
+    let createdDir: string | undefined;
+    try {
+      const r = await runCrontab(["-"], { input: "line1\n" });
+      createdDir = mockMkdtempSync.mock.results[0]?.value as string | undefined;
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("ENOSPC: no space left on device");
+      expect(createdDir).toBeTruthy();
+      expect(mockRmdirSync).toHaveBeenCalledWith(createdDir);
+      expect(existsSync(createdDir!)).toBe(false);
+    } finally {
+      if (createdDir && existsSync(createdDir)) {
+        rmdirSync(createdDir);
+      }
+    }
   });
 });

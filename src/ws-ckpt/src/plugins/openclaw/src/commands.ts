@@ -31,6 +31,28 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+function formatExecError(error: unknown): CommandOutput {
+  const err = (typeof error === "object" && error !== null ? error : {}) as {
+    code?: number | string;
+    stdout?: string | Buffer;
+    stderr?: string | Buffer;
+    message?: string;
+  };
+  const rawStderr = err.stderr != null ? String(err.stderr) : "";
+  const rawMessage = typeof err.message === "string" ? err.message : "";
+  const stderr = rawStderr.trim()
+    ? rawStderr
+    : rawMessage.trim()
+      ? rawMessage
+      : "Unknown command error";
+
+  return {
+    exitCode: typeof err.code === "number" ? err.code : 1,
+    stdout: err.stdout != null ? String(err.stdout) : "",
+    stderr,
+  };
+}
+
 /**
  * Executes ws-ckpt CLI commands and returns structured output.
  *
@@ -310,18 +332,7 @@ export class CommandExecutor {
       };
     } catch (error: unknown) {
       // execFile rejects with an error that may contain exit code and output.
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error);
     }
   }
 
@@ -344,9 +355,11 @@ export async function runCrontab(
   const timeout = opts?.timeout ?? 10_000;
 
   if (opts?.input !== undefined) {
-    const tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
-    const tmpFile = join(tmpDir, "crontab");
+    let tmpDir: string | undefined;
+    let tmpFile: string | undefined;
     try {
+      tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
+      tmpFile = join(tmpDir, "crontab");
       writeFileSync(tmpFile, opts.input, "utf-8");
       const { stdout, stderr } = await execFileAsync("crontab", [tmpFile], {
         timeout,
@@ -354,19 +367,14 @@ export async function runCrontab(
       });
       return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
     } catch (error: unknown) {
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error);
     } finally {
-      try { unlinkSync(tmpFile); rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      if (tmpFile) {
+        try { unlinkSync(tmpFile); } catch { /* cleanup best-effort */ }
+      }
+      if (tmpDir) {
+        try { rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      }
     }
   }
 
@@ -377,16 +385,6 @@ export async function runCrontab(
     });
     return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
   } catch (error: unknown) {
-    const err = error as {
-      code?: number | string;
-      stdout?: string;
-      stderr?: string;
-      message?: string;
-    };
-    return {
-      exitCode: typeof err.code === "number" ? err.code : 1,
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? err.message ?? "Unknown command error",
-    };
+    return formatExecError(error);
   }
 }

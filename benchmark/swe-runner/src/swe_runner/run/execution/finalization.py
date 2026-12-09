@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import suppress
 
 import swe_runner.run.workspace.patches as patches
 from swe_runner.agents import PreparedAgentRun
@@ -57,7 +58,8 @@ def finalize_instance_result(
             success=success,
         )
     except Exception as exc:
-        logger.exception("INSTANCE_POST_FAILED instance=%s agent=%s", prepared.instance.instance_id, agent_name)
+        with suppress(Exception):
+            logger.exception("INSTANCE_POST_FAILED instance=%s agent=%s", prepared.instance.instance_id, agent_name)
         return InstanceResult(
             instance=prepared.instance,
             prediction=None,

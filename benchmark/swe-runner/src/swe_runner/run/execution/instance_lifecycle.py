@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
@@ -45,7 +46,7 @@ class InstanceRunLifecycle:
         self._agent = agent
         self._settings = settings
         self._output_dir = output_dir
-        self._output_store = output_store or RunOutputStore(output_dir)
+        self._output_store = output_store if output_store is not None else RunOutputStore(output_dir)
 
     def run(self, instance: SWEInstance) -> InstanceResult:
         """Execute the full lifecycle for one instance."""
@@ -80,6 +81,7 @@ class InstanceRunLifecycle:
             prepared=prepared,
             agent_result=agent_result,
             output_dir=self._output_dir,
+            output_store=self._output_store,
         )
         self._log_end(result, thread_name)
         return result
@@ -88,16 +90,18 @@ class InstanceRunLifecycle:
         try:
             return self._agent.prepare(instance, self._settings), ""
         except Exception as exc:
-            logger.exception("AGENT_PREPARE_FAILED instance=%s agent=%s", instance.instance_id, self._agent.name)
+            with suppress(Exception):
+                logger.exception("AGENT_PREPARE_FAILED instance=%s agent=%s", instance.instance_id, self._agent.name)
             return None, f"Prepare error: {exc}"
 
     def _write_input_manifest(self, prepared: PreparedAgentRun) -> str | None:
         try:
             manifest_path = write_input_manifest(self._output_dir, agent_name=self._agent.name, prepared=prepared)
         except Exception as exc:
-            logger.exception(
-                "INPUT_MANIFEST_FAILED instance=%s agent=%s", prepared.instance.instance_id, self._agent.name
-            )
+            with suppress(Exception):
+                logger.exception(
+                    "INPUT_MANIFEST_FAILED instance=%s agent=%s", prepared.instance.instance_id, self._agent.name
+                )
             return f"Input manifest error: {exc}"
 
         prepared.metadata = (
@@ -121,13 +125,14 @@ class InstanceRunLifecycle:
             agent_result = self._agent.run(prepared)
         except Exception as exc:
             duration = round(time.monotonic() - start_time, 2)
-            logger.exception(
-                "AGENT_FAILED instance=%s agent=%s thread=%s duration=%.2fs",
-                prepared.instance.instance_id,
-                self._agent.name,
-                thread_name,
-                duration,
-            )
+            with suppress(Exception):
+                logger.exception(
+                    "AGENT_FAILED instance=%s agent=%s thread=%s duration=%.2fs",
+                    prepared.instance.instance_id,
+                    self._agent.name,
+                    thread_name,
+                    duration,
+                )
             return AgentResult(
                 raw_output=str(exc),
                 patch=None,

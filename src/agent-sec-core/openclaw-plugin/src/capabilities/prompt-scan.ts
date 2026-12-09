@@ -86,24 +86,34 @@ export const promptScan: SecurityCapability = {
           return undefined; // CLI 不可用 -> fail-open
         }
 
-        const scanResult = JSON.parse(result.stdout);
-        const verdict = scanResult.verdict;
-        const findings: any[] = scanResult.findings ?? [];
+        const parsed: unknown = JSON.parse(result.stdout);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return undefined;
+        }
+        const scanResult = parsed as Record<string, unknown>;
+        const verdict = safeString(scanResult.verdict);
+        const findings: unknown[] = Array.isArray(scanResult.findings)
+          ? scanResult.findings
+          : [];
 
         if (verdict === "pass" || findings.length === 0) {
           api.logger.info(`[prompt-scan] pass`);
           return undefined;
         }
 
-        const threatType: string = scanResult.threat_type ?? "";
-        const riskLevel: string = scanResult.risk_level ?? "unknown";
-        const confidence: number | undefined = scanResult.confidence;
+        const threatType = safeString(scanResult.threat_type);
+        const riskLevel = safeString(scanResult.risk_level) || "unknown";
+        const confidence =
+          typeof scanResult.confidence === "number" &&
+          Number.isFinite(scanResult.confidence)
+            ? scanResult.confidence
+            : undefined;
 
         const detailLines: string[] = [
           `  攻击类型 : ${threatType || "unknown"}`,
           `  风险等级 : ${riskLevel}`,
           `  拦截环节 : 用户输入扫描 (${inputHook})`,
-          ...(confidence != null ? [`  模型置信度: ${(confidence * 100).toFixed(1)}%`] : []),
+          ...(confidence !== undefined ? [`  模型置信度: ${(confidence * 100).toFixed(1)}%`] : []),
         ];
         const detailMsg = detailLines.join("\n");
 

@@ -67,34 +67,58 @@ function findingRisk(finding: Record<string, unknown>, verdict: string): "high" 
   return verdict === "deny" ? "high" : "general";
 }
 
+type TruncatedSummaryCounts = { high: number; general: number; total: number };
+
+function truncatedSummaryCounts(summary: unknown): TruncatedSummaryCounts | undefined {
+  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) return undefined;
+  const data = summary as Record<string, unknown>;
+  if (
+    data.findings_truncated !== true ||
+    typeof data.by_severity !== "object" ||
+    data.by_severity === null ||
+    Array.isArray(data.by_severity)
+  ) {
+    return undefined;
+  }
+  const counts = data.by_severity as Record<string, unknown>;
+  const high = counts.deny ?? 0;
+  const general = counts.warn ?? 0;
+  const total = data.total;
+  if (
+    typeof high === "number" &&
+    typeof general === "number" &&
+    typeof total === "number" &&
+    Number.isSafeInteger(high) &&
+    Number.isSafeInteger(general) &&
+    high >= 0 &&
+    general >= 0 &&
+    total === high + general &&
+    total > 0
+  ) {
+    return { high, general, total };
+  }
+  return undefined;
+}
+
+function filterFindingRecords(findings: unknown[]): Record<string, unknown>[] {
+  return findings.filter(
+    (finding): finding is Record<string, unknown> =>
+      typeof finding === "object" && finding !== null && !Array.isArray(finding),
+  );
+}
+
+function hasActionableFindings(findings: Record<string, unknown>[], summary?: unknown): boolean {
+  return findings.length > 0 || truncatedSummaryCounts(summary) !== undefined;
+}
+
 function riskSummary(
   verdict: string,
   findings: Record<string, unknown>[],
   summary?: unknown,
 ): string {
-  if (typeof summary === "object" && summary !== null) {
-    const data = summary as Record<string, unknown>;
-    if (
-      data.findings_truncated === true &&
-      typeof data.by_severity === "object" &&
-      data.by_severity !== null
-    ) {
-      const counts = data.by_severity as Record<string, unknown>;
-      const high = counts.deny ?? 0;
-      const general = counts.warn ?? 0;
-      const total = data.total;
-      if (
-        typeof high === "number" &&
-        typeof general === "number" &&
-        Number.isSafeInteger(high) &&
-        Number.isSafeInteger(general) &&
-        high >= 0 &&
-        general >= 0 &&
-        total === high + general
-      ) {
-        return `检测到 ${total} 项敏感信息（高风险 ${high}、一般风险 ${general}；明细已省略）`;
-      }
-    }
+  const truncated = truncatedSummaryCounts(summary);
+  if (truncated) {
+    return `检测到 ${truncated.total} 项敏感信息（高风险 ${truncated.high}、一般风险 ${truncated.general}；明细已省略）`;
   }
   const highCount = findings.filter((finding) => findingRisk(finding, verdict) === "high").length;
   const generalCount = findings.length - highCount;
@@ -114,12 +138,7 @@ function formatPiiWarning(
   finalMessage = "本次仅提醒，未触发确认或阻断。",
   summary?: unknown,
 ): string {
-  const typedFindings = findings.filter(
-    (finding): finding is Record<string, unknown> =>
-      typeof finding === "object" &&
-      finding !== null &&
-      !Array.isArray(finding),
-  );
+  const typedFindings = filterFindingRecords(findings);
   return `[pii-checker] ${riskSummary(verdict, typedFindings, summary)}；${finalMessage}`;
 }
 
@@ -174,7 +193,9 @@ async function scanPiiText(
   ctx: any,
   text: string,
   source: string,
-): Promise<{ verdict: string; findings: unknown[]; summary?: unknown } | undefined> {
+): Promise<
+  { verdict: string; findings: Record<string, unknown>[]; summary?: unknown } | undefined
+> {
   const result = await callAgentSecCli(buildScanArgs(source, cfg.includeLowConfidence), {
     timeout: CLI_TIMEOUT_MS,
     stdin: text,
@@ -187,13 +208,9 @@ async function scanPiiText(
     return undefined;
   }
 
-  let scanResult: { verdict?: unknown; findings?: unknown; summary?: unknown };
+  let parsed: unknown;
   try {
-    scanResult = JSON.parse(result.stdout) as {
-      verdict?: unknown;
-      findings?: unknown;
-      summary?: unknown;
-    };
+    parsed = JSON.parse(result.stdout);
   } catch (error) {
     api.logger.warn(
       `[pii-checker] CLI returned invalid JSON, failed open: ${
@@ -202,9 +219,20 @@ async function scanPiiText(
     );
     return undefined;
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    api.logger.warn("[pii-checker] CLI returned non-object JSON, failed open");
+    return undefined;
+  }
+  const scanResult = parsed as {
+    verdict?: unknown;
+    findings?: unknown;
+    summary?: unknown;
+  };
   return {
     verdict: safeString(scanResult.verdict) || "pass",
-    findings: Array.isArray(scanResult.findings) ? scanResult.findings : [],
+    findings: Array.isArray(scanResult.findings)
+      ? filterFindingRecords(scanResult.findings)
+      : [],
     summary: scanResult.summary,
   };
 }
@@ -285,7 +313,7 @@ export const piiScan: SecurityCapability = {
         if (scanResult === undefined) return undefined;
         const { verdict, findings, summary } = scanResult;
 
-        if (verdict === "pass" || findings.length === 0) {
+        if (verdict === "pass" || !hasActionableFindings(findings, summary)) {
           api.logger.info("[pii-checker] pass");
           return undefined;
         }
@@ -360,7 +388,7 @@ export const piiScan: SecurityCapability = {
           );
           if (scanResult === undefined) return undefined;
           const { verdict, findings, summary } = scanResult;
-          if (verdict === "pass" || findings.length === 0) return undefined;
+          if (verdict === "pass" || !hasActionableFindings(findings, summary)) return undefined;
           if (verdict !== "warn" && verdict !== "deny") return undefined;
           if (cfg.policy === "observe") return undefined;
           const warning = logPiiWarning(
@@ -412,7 +440,7 @@ export const piiScan: SecurityCapability = {
         );
         if (scanResult === undefined) return undefined;
         const { verdict, findings, summary } = scanResult;
-        if (verdict === "pass" || findings.length === 0) return undefined;
+        if (verdict === "pass" || !hasActionableFindings(findings, summary)) return undefined;
         if (verdict !== "warn" && verdict !== "deny") return undefined;
         if (cfg.policy !== "observe") {
           const cannotEnforce =
@@ -452,7 +480,7 @@ export const piiScan: SecurityCapability = {
         );
         if (scanResult === undefined) return undefined;
         const { verdict, findings, summary } = scanResult;
-        if (verdict === "pass" || findings.length === 0) return undefined;
+        if (verdict === "pass" || !hasActionableFindings(findings, summary)) return undefined;
         if (verdict !== "warn" && verdict !== "deny") return undefined;
         if (cfg.policy !== "observe") {
           logPiiWarning(

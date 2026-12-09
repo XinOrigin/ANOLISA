@@ -79,8 +79,13 @@ export const codeScan: SecurityCapability = {
 
         failureReason = "invalid-response";
         const scanResult = JSON.parse(result.stdout);
-        if (!scanResult || !["pass", "warn", "deny", "error"].includes(scanResult.verdict) ||
-            (scanResult.findings !== undefined && !Array.isArray(scanResult.findings))) {
+        if (
+          !scanResult ||
+          typeof scanResult !== "object" ||
+          Array.isArray(scanResult) ||
+          !["pass", "warn", "deny", "error"].includes(scanResult.verdict) ||
+          (scanResult.findings !== undefined && !Array.isArray(scanResult.findings))
+        ) {
           throw new SyntaxError("Invalid scanner response");
         }
         if (scanResult.verdict === "error") {
@@ -89,11 +94,15 @@ export const codeScan: SecurityCapability = {
         }
         failureReason = "decision-error";
         const verdict = scanResult.verdict;
-        const findings = scanResult.findings ?? [];
+        const rawFindings: unknown[] = Array.isArray(scanResult.findings) ? scanResult.findings : [];
+        const findings = rawFindings.filter(
+          (f): f is Record<string, unknown> =>
+            typeof f === "object" && f !== null && !Array.isArray(f),
+        );
 
         // Self-protect: force block if the command would disable this plugin
         const selfProtectFinding = findings.find(
-          (f: any) => f.rule_id === "shell-self-protect-openclaw",
+          (f) => f.rule_id === "shell-self-protect-openclaw",
         );
         if (selfProtectFinding) {
           const msg = `[agent-sec-core] 自我保护：该命令将禁用 agent-sec 安全插件。如果您确实需要禁用，请手动执行以下命令：\n\n  ${command}\n\n出于安全原因，AI agent 无法执行此操作。`;
@@ -107,7 +116,7 @@ export const codeScan: SecurityCapability = {
         }
 
         // 构建提示信息（与 cosh hook 的 msg 格式一致）
-        const descs = findings.map((f: any) => `- ${f.desc_zh}`);
+        const descs = findings.map((f) => `- ${findingDescription(f)}`);
         const msg = `[code-scanner] Detected ${findings.length} issue(s):\n${descs.join("\n")}\n\nCommand: ${command}`;
         const details = "\nDetails: logs.";
         const description = truncateApprovalText(
@@ -182,11 +191,20 @@ export const codeScan: SecurityCapability = {
   },
 };
 
-function extractPluginMutation(event: {
-  toolName: string;
-  params: Record<string, unknown>;
-}): { action: "disable" | "uninstall" } | undefined {
-  let params = event.params;
+function findingDescription(f: Record<string, unknown>): string {
+  if (typeof f.desc_zh === "string" && f.desc_zh) return f.desc_zh;
+  if (typeof f.desc_en === "string" && f.desc_en) return f.desc_en;
+  return typeof f.rule_id === "string" && f.rule_id ? f.rule_id : "unknown";
+}
+
+function extractPluginMutation(
+  event: { toolName?: unknown; params?: unknown } | null | undefined,
+): { action: "disable" | "uninstall" } | undefined {
+  if (!event || typeof event !== "object") return undefined;
+  if (!event.params || typeof event.params !== "object" || Array.isArray(event.params)) {
+    return undefined;
+  }
+  let params = event.params as Record<string, unknown>;
   if (event.toolName === "tool_call") {
     if (params.id !== "plugins" && params.id !== "openclaw:core:plugins") return undefined;
     if (!params.args || typeof params.args !== "object" || Array.isArray(params.args)) return undefined;
@@ -202,11 +220,16 @@ function extractPluginMutation(event: {
 }
 
 /** 从 event 中提取 shell 命令，无法提取则返回 undefined */
-function extractCommand(event: { toolName: string; params: Record<string, unknown> }): string | undefined {
+function extractCommand(
+  event: { toolName?: unknown; params?: unknown } | null | undefined,
+): string | undefined {
   // OpenClaw 唯一的 shell 执行工具是 exec，参数字段为 command
   // 参考: https://docs.openclaw.ai/tools/exec
-  if (event.toolName !== "exec") return undefined;
-  const cmd = event.params.command;
+  if (!event || typeof event !== "object" || event.toolName !== "exec") return undefined;
+  if (!event.params || typeof event.params !== "object" || Array.isArray(event.params)) {
+    return undefined;
+  }
+  const cmd = (event.params as Record<string, unknown>).command;
   if (typeof cmd !== "string" || !cmd.trim()) return undefined;
   return cmd;
 }

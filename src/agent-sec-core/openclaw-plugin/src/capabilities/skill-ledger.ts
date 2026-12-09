@@ -19,6 +19,7 @@ import {
 
 type ExposureSummary = {
   latestStatus: string;
+  reasonCode?: unknown;
   message: string | null;
   skillName?: string;
   [key: string]: unknown;
@@ -94,7 +95,20 @@ function resolveSkillDir(skillMdPath: string): string {
   return resolve(dirname(skillMdPath));
 }
 
-function confirmationSeverity(status: string): "warning" | "critical" | undefined {
+function isTamperedReasonCode(reasonCode: unknown): boolean {
+  return (
+    typeof reasonCode === "string" &&
+    reasonCode.trim().toLowerCase() === "tampered"
+  );
+}
+
+function confirmationSeverity(
+  status: string,
+  reasonCode?: unknown,
+): "warning" | "critical" | undefined {
+  if (isTamperedReasonCode(reasonCode)) {
+    return "critical";
+  }
   return CONFIRMATION_SEVERITY[status];
 }
 
@@ -239,11 +253,14 @@ export const skillLedger: SecurityCapability = {
             return { block: true, blockReason: message };
           }
 
-          const severity = confirmationSeverity(status);
+          const severity = confirmationSeverity(status, summary.reasonCode);
           if (cfg.policy === "ask" && severity) {
+            const badgeStatus = isTamperedReasonCode(summary.reasonCode)
+              ? "tampered"
+              : status;
             const details = "\nDetails: logs.";
             const description = truncateApprovalText(
-              `[skill-ledger][${status}] Skill: ${truncateApprovalText(skillName, 48)}; ${summary.message}`,
+              `[skill-ledger][${badgeStatus}] Skill: ${truncateApprovalText(skillName, 48)}; ${summary.message}`,
               256 - details.length,
             ) + details;
             return {

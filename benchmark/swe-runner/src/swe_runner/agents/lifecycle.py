@@ -49,7 +49,8 @@ class PreparedAgentRun:
             try:
                 callback()
             except Exception:
-                logger.exception("AGENT_CLEANUP_FAILED instance=%s", self.instance.instance_id)
+                with suppress(Exception):
+                    logger.exception("AGENT_CLEANUP_FAILED instance=%s", self.instance.instance_id)
 
     def cleanup_after_abort(self) -> None:
         """Release remaining resources without replacing an existing execution exception."""

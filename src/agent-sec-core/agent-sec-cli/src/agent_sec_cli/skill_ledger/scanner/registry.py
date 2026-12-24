@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from agent_sec_cli.skill_ledger.config import load_config
+from agent_sec_cli.skill_ledger.errors import ConfigError
 from agent_sec_cli.skill_ledger.scanner.names import validate_scanner_name
 
 
@@ -43,13 +44,37 @@ class ScannerInfo:
     def from_dict(cls, d: dict[str, Any]) -> "ScannerInfo":
         """Construct from a raw config dict entry."""
         known = {"name", "type", "parser", "description", "enabled"}
-        canonical_name = validate_scanner_name(str(d["name"]))
+        raw_name = d.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            raise ConfigError("scanner entry name must be a non-empty string")
+        try:
+            canonical_name = validate_scanner_name(raw_name)
+        except ValueError as exc:
+            raise ConfigError(f"scanner entry name: {exc}") from exc
+        scanner_type = d.get("type", "skill")
+        if not isinstance(scanner_type, str) or not scanner_type:
+            raise ConfigError(
+                f"scanner {canonical_name!r}: type must be a non-empty string"
+            )
+        parser = d.get("parser", "findings-array")
+        if not isinstance(parser, str) or not parser:
+            raise ConfigError(
+                f"scanner {canonical_name!r}: parser must be a non-empty string"
+            )
+        description = d.get("description", "")
+        if not isinstance(description, str):
+            raise ConfigError(
+                f"scanner {canonical_name!r}: description must be a string"
+            )
+        enabled = d.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"scanner {canonical_name!r}: enabled must be a boolean")
         return cls(
             name=canonical_name,
-            type=d.get("type", "skill"),
-            parser=d.get("parser", "findings-array"),
-            description=d.get("description", ""),
-            enabled=d.get("enabled", True),
+            type=scanner_type,
+            parser=parser,
+            description=description,
+            enabled=enabled,
             extra={k: v for k, v in d.items() if k not in known},
         )
 
@@ -71,9 +96,12 @@ class ParserInfo:
     @classmethod
     def from_dict(cls, name: str, d: dict[str, Any]) -> "ParserInfo":
         """Construct from a raw config dict entry."""
+        parser_type = d.get("type", "findings-array")
+        if not isinstance(parser_type, str) or not parser_type:
+            raise ConfigError(f"parser {name!r}: type must be a non-empty string")
         return cls(
             name=name,
-            type=d.get("type", "findings-array"),
+            type=parser_type,
             extra={k: v for k, v in d.items() if k != "type"},
         )
 
@@ -102,16 +130,26 @@ class ScannerRegistry:
         if config is None:
             config = load_config()
 
+        raw_scanners = config.get("scanners", [])
+        if not isinstance(raw_scanners, list):
+            raise ConfigError("scanners must be a list")
         scanners: dict[str, ScannerInfo] = {}
-        for entry in config.get("scanners", []):
-            if isinstance(entry, dict) and "name" in entry:
-                info = ScannerInfo.from_dict(entry)
-                scanners[info.name] = info
+        for index, entry in enumerate(raw_scanners):
+            if not isinstance(entry, dict):
+                raise ConfigError(f"scanners[{index}] must be an object")
+            if "name" not in entry:
+                raise ConfigError(f"scanners[{index}].name is required")
+            info = ScannerInfo.from_dict(entry)
+            scanners[info.name] = info
 
+        raw_parsers = config.get("parsers", {})
+        if not isinstance(raw_parsers, dict):
+            raise ConfigError("parsers must be an object")
         parsers: dict[str, ParserInfo] = {}
-        for name, entry in config.get("parsers", {}).items():
-            if isinstance(entry, dict):
-                parsers[name] = ParserInfo.from_dict(name, entry)
+        for name, entry in raw_parsers.items():
+            if not isinstance(entry, dict):
+                raise ConfigError(f"parsers.{name} must be an object")
+            parsers[name] = ParserInfo.from_dict(name, entry)
 
         return cls(scanners=scanners, parsers=parsers)
 

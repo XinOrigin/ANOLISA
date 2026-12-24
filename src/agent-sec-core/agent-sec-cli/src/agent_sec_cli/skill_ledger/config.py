@@ -160,18 +160,26 @@ def default_skill_dir_entries() -> list[str]:
     return [*DEFAULT_SKILL_DIRS, f"{get_anolisa_skill_dir()}/*"]
 
 
+def _managed_skill_dir_values(config: dict[str, Any]) -> list[str]:
+    """Return ``managedSkillDirs`` entries, ignoring malformed non-list values."""
+    entries = config.get("managedSkillDirs", [])
+    if not isinstance(entries, list):
+        return []
+    return [str(v) for v in entries]
+
+
 def effective_skill_dir_entries(config: dict[str, Any]) -> list[str]:
     """Return built-in plus managed skill directory entries for discovery."""
     entries: list[str] = []
     if config.get("enableDefaultSkillDirs", True):
         entries.extend(default_skill_dir_entries())
-    entries.extend(str(v) for v in config.get("managedSkillDirs", []))
+    entries.extend(_managed_skill_dir_values(config))
     return _compact_skill_dirs(entries)
 
 
 def managed_skill_dir_entries(config: dict[str, Any]) -> list[str]:
     """Return only explicitly managed skill directory entries."""
-    return _compact_skill_dirs([str(v) for v in config.get("managedSkillDirs", [])])
+    return _compact_skill_dirs(_managed_skill_dir_values(config))
 
 
 def deprecated_skill_dir_entries(config: dict[str, Any]) -> list[str]:
@@ -180,6 +188,67 @@ def deprecated_skill_dir_entries(config: dict[str, Any]) -> list[str]:
     if isinstance(entries, list):
         return [str(v) for v in entries]
     return []
+
+
+def _validate_scanner_entry_shape(scanner: Any, index: int, path: Path) -> None:
+    """Reject a malformed ``scanners[]`` entry before it reaches the registry."""
+    if not isinstance(scanner, dict):
+        raise ConfigError(f"{path}: scanners[{index}] must be an object")
+    name = scanner.get("name")
+    if not isinstance(name, str) or not name:
+        raise ConfigError(f"{path}: scanners[{index}].name must be a non-empty string")
+    for field in ("type", "parser"):
+        if field in scanner and (
+            not isinstance(scanner[field], str) or not scanner[field]
+        ):
+            raise ConfigError(
+                f"{path}: scanners[{index}].{field} must be a non-empty string"
+            )
+    if "description" in scanner and not isinstance(scanner["description"], str):
+        raise ConfigError(f"{path}: scanners[{index}].description must be a string")
+    if "enabled" in scanner and not isinstance(scanner["enabled"], bool):
+        raise ConfigError(f"{path}: scanners[{index}].enabled must be a boolean")
+
+
+def _validate_parser_entry_shape(name: str, parser: Any, path: Path) -> None:
+    """Reject a malformed ``parsers{}`` entry before it reaches the registry."""
+    if not isinstance(parser, dict):
+        raise ConfigError(f"{path}: parsers.{name} must be an object")
+    if "type" in parser and (not isinstance(parser["type"], str) or not parser["type"]):
+        raise ConfigError(f"{path}: parsers.{name}.type must be a non-empty string")
+
+
+def _validate_config_shapes(cfg: dict[str, Any], path: Path) -> None:
+    """Reject malformed config containers before defaults are merged.
+
+    ``load_config`` is the boundary for the user-editable ``config.json``:
+    every container and scalar that later code iterates or compares must
+    already have the documented type, otherwise a typo turns into a raw
+    ``TypeError``/``AttributeError`` inside the scanner registry or silently
+    changes discovery behavior.
+    """
+    if "enableDefaultSkillDirs" in cfg and not isinstance(
+        cfg["enableDefaultSkillDirs"], bool
+    ):
+        raise ConfigError(f"{path}: enableDefaultSkillDirs must be a boolean")
+    if "managedSkillDirs" in cfg:
+        entries = cfg["managedSkillDirs"]
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, str) for entry in entries
+        ):
+            raise ConfigError(f"{path}: managedSkillDirs must be a list of strings")
+    if "scanners" in cfg:
+        scanners = cfg["scanners"]
+        if not isinstance(scanners, list):
+            raise ConfigError(f"{path}: scanners must be a list")
+        for index, scanner in enumerate(scanners):
+            _validate_scanner_entry_shape(scanner, index, path)
+    if "parsers" in cfg:
+        parsers = cfg["parsers"]
+        if not isinstance(parsers, dict):
+            raise ConfigError(f"{path}: parsers must be an object")
+        for name, parser in parsers.items():
+            _validate_parser_entry_shape(name, parser, path)
 
 
 def load_config() -> dict[str, Any]:
@@ -198,13 +267,12 @@ def load_config() -> dict[str, Any]:
             resolve_activation_policy(cfg)
         except ConfigError as exc:
             raise ConfigError(f"{path}: {exc.reason}") from exc
-        scanners = cfg.get("scanners", [])
-        for index, scanner in enumerate(scanners if isinstance(scanners, list) else []):
-            if isinstance(scanner, dict) and "name" in scanner:
-                try:
-                    validate_scanner_name(str(scanner["name"]))
-                except ValueError as exc:
-                    raise ConfigError(f"{path}: scanners[{index}].name: {exc}") from exc
+        _validate_config_shapes(cfg, path)
+        for index, scanner in enumerate(cfg.get("scanners", [])):
+            try:
+                validate_scanner_name(scanner["name"])
+            except ValueError as exc:
+                raise ConfigError(f"{path}: scanners[{index}].name: {exc}") from exc
         if _DEPRECATED_SKILL_DIRS_KEY in cfg:
             logger.warning(
                 "Ignoring deprecated skill-ledger config key %r in %s; use "
@@ -450,7 +518,7 @@ def remember_skill_dir(
     else:
         entry = str(skill_dir)
 
-    existing = list(config.get("managedSkillDirs", []))
+    existing = _managed_skill_dir_values(config)
     if entry not in existing:
         existing.append(entry)
     config["managedSkillDirs"] = _compact_skill_dirs(existing)

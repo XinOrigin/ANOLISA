@@ -258,6 +258,8 @@ class SigningBackend(Protocol):
 
 **合并策略**：默认目录默认启用，由 `enableDefaultSkillDirs` 控制；`managedSkillDirs` 存放 skill-ledger 动态管理或用户额外配置的目录。解析时默认目录在前，`managedSkillDirs` 在后，自动去重。`scanners` 按 `name` 合并，用户配置可覆盖同名扫描器；`activationPolicy` 是全局运行态策略，当前只执行 `pass_warn_only` 行为，配置校验在合并默认配置前执行，错误抛出 `ConfigError`；`signingBackend` 当前会被读取到配置摘要中，但不会改变实际签名后端。
 
+**配置形状校验**：`load_config()` 在合并默认配置前校验 `config.json` 的容器与字段类型，避免拼写错误在后续注册表或目录解析中变成裸 `TypeError`/`AttributeError` 或静默改变行为：`enableDefaultSkillDirs` 必须为布尔值；`managedSkillDirs` 必须为字符串列表；`scanners` 必须为对象列表，每项 `name` 为非空字符串，`type`/`parser` 若存在须为非空字符串，`description` 若存在须为字符串，`enabled` 若存在须为布尔值；`parsers` 必须为对象映射，每项须为对象且 `type` 若存在须为非空字符串。`ScannerRegistry.from_config()` 与 `ScannerInfo.from_dict()`/`ParserInfo.from_dict()` 对直接传入的配置执行同样的形状校验，非法输入统一抛出 `ConfigError`，不再静默丢弃条目。
+
 **自动记忆**：用户对某个 skill 执行 `scan` 或 `certify` 时，若该 skill 目录未被 `managedSkillDirs` 覆盖，会自动追加到该配置。其中 `scan` 只在 manifest 持久化成功或成功返回 `noop` 后记忆；scanner 失败、落盘失败和批量跳过均不触发记忆。`check` 是只读状态检查，不会写配置、manifest 或 snapshot。raw 用户默认根的直接子 Skill 仅登记自身路径，避免可写 Skill 将只读兄弟 Skill 一并纳管；其它根目录下若有 ≥2 个包含 `SKILL.md` 的兄弟 skill，则追加父目录 glob（`parent/*`）而非单个路径。追加后自动压缩（compact）：若某 glob 已覆盖某个单目录条目，则移除冗余的单目录条目。已有 glob 不自动收窄，因为配置不区分用户显式设置与历史自动登记；确认属于误扩大的 raw 根条目后，可手动替换为需要纳管的各个 Skill 路径。
 
 #### 默认后端：Ed25519 + 加密密钥文件

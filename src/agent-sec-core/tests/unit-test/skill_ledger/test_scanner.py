@@ -24,6 +24,7 @@ from agent_sec_cli.skill_ledger.core.certifier import (
     _auto_invoke_scanners,
     _determine_scan_status,
 )
+from agent_sec_cli.skill_ledger.errors import ConfigError
 from agent_sec_cli.skill_ledger.models.finding import NormalizedFinding
 from agent_sec_cli.skill_ledger.scanner.builtins.cisco_static.scanner import (
     SCANNER_NAME as CISCO_STATIC_SCANNER_NAME,
@@ -43,6 +44,7 @@ from agent_sec_cli.skill_ledger.scanner.builtins.dispatcher import (
 from agent_sec_cli.skill_ledger.scanner.parsers import parse_findings
 from agent_sec_cli.skill_ledger.scanner.registry import (
     ParserInfo,
+    ScannerInfo,
     ScannerRegistry,
 )
 from agent_sec_cli.skill_ledger.scanner.skill_code_scanner import (
@@ -863,6 +865,93 @@ class TestCiscoStaticScanner(unittest.TestCase):
             findings = scan_cisco_static_skill(skill)
             rules = {finding["rule"] for finding in findings}
             self.assertNotIn("undeclared-network-access", rules)
+
+
+class TestRegistryConfigValidation(unittest.TestCase):
+    """Registry construction must reject malformed config instead of dropping entries."""
+
+    def test_from_config_rejects_non_list_scanners(self):
+        with self.assertRaisesRegex(ConfigError, "scanners must be a list"):
+            ScannerRegistry.from_config({"scanners": 123})
+
+    def test_from_config_rejects_non_object_scanner_entry(self):
+        with self.assertRaisesRegex(ConfigError, r"scanners\[0\] must be an object"):
+            ScannerRegistry.from_config({"scanners": ["code-scanner"]})
+
+    def test_from_config_rejects_scanner_entry_without_name(self):
+        with self.assertRaisesRegex(ConfigError, r"scanners\[0\]\.name is required"):
+            ScannerRegistry.from_config({"scanners": [{"type": "builtin"}]})
+
+    def test_from_config_rejects_non_string_scanner_type(self):
+        config = {"scanners": [{"name": "code-scanner", "type": 5}]}
+        with self.assertRaisesRegex(ConfigError, "type must be a non-empty string"):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_non_string_scanner_parser(self):
+        config = {"scanners": [{"name": "code-scanner", "parser": 5}]}
+        with self.assertRaisesRegex(ConfigError, "parser must be a non-empty string"):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_non_string_scanner_description(self):
+        config = {"scanners": [{"name": "code-scanner", "description": 5}]}
+        with self.assertRaisesRegex(ConfigError, "description must be a string"):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_non_boolean_scanner_enabled(self):
+        config = {"scanners": [{"name": "code-scanner", "enabled": "false"}]}
+        with self.assertRaisesRegex(ConfigError, "enabled must be a boolean"):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_retired_scanner_name(self):
+        config = {"scanners": [{"name": "skill-code-scanner"}]}
+        with self.assertRaisesRegex(ConfigError, "unsupported scanner name"):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_non_object_parsers(self):
+        with self.assertRaisesRegex(ConfigError, "parsers must be an object"):
+            ScannerRegistry.from_config({"parsers": []})
+
+    def test_from_config_rejects_non_object_parser_entry(self):
+        config = {"parsers": {"findings-array": "x"}}
+        with self.assertRaisesRegex(
+            ConfigError, r"parsers\.findings-array must be an object"
+        ):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_rejects_non_string_parser_type(self):
+        config = {"parsers": {"findings-array": {"type": 5}}}
+        with self.assertRaisesRegex(
+            ConfigError, r"parser 'findings-array': type must be a non-empty string"
+        ):
+            ScannerRegistry.from_config(config)
+
+    def test_from_config_accepts_valid_entries(self):
+        config = {
+            "scanners": [
+                {
+                    "name": "code-scanner",
+                    "type": "builtin",
+                    "parser": "findings-array",
+                    "enabled": True,
+                },
+                {"name": "disabled-one", "type": "cli", "enabled": False},
+            ],
+            "parsers": {"findings-array": {"type": "findings-array"}},
+        }
+        registry = ScannerRegistry.from_config(config)
+        self.assertEqual(registry.get_scanner("code-scanner").type, "builtin")
+        self.assertEqual(
+            registry.get_parser_for_scanner("code-scanner").type, "findings-array"
+        )
+        self.assertNotIn("disabled-one", [s.name for s in registry.list_scanners()])
+
+    def test_scanner_info_from_dict_rejects_missing_name(self):
+        with self.assertRaisesRegex(ConfigError, "name must be a non-empty string"):
+            ScannerInfo.from_dict({"type": "builtin"})
+
+    def test_parser_info_from_dict_rejects_non_string_type(self):
+        with self.assertRaisesRegex(ConfigError, "type must be a non-empty string"):
+            ParserInfo.from_dict("findings-array", {"type": 5})
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from agent_sec_cli.skill_ledger.config import (
     is_default_user_skill_dir,
     is_managed_covered,
     load_config,
+    managed_skill_dir_entries,
     remember_skill_dir,
     resolve_activation_policy,
     resolve_managed_skill_dirs,
@@ -291,6 +292,132 @@ class TestConfigMerge(unittest.TestCase):
             )
         finally:
             shutil.rmtree(cfg_dir)
+
+
+class TestConfigShapeValidation(unittest.TestCase):
+    """Malformed config.json shapes must fail at load time, not deep in the registry."""
+
+    def _load_payload(self, payload: dict):
+        cfg_dir = Path(tempfile.mkdtemp())
+        try:
+            cfg_path = cfg_dir / "config.json"
+            cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+            before = cfg_path.read_bytes()
+            with patch.object(config_module, "get_config_dir", return_value=cfg_dir):
+                with patch.object(config_module, "_deep_merge_config") as merge:
+                    with self.assertRaises(ConfigError) as raised:
+                        load_config()
+                    merge.assert_not_called()
+            self.assertEqual(cfg_path.read_bytes(), before)
+            return raised.exception
+        finally:
+            shutil.rmtree(cfg_dir)
+
+    def test_load_config_rejects_non_list_scanners(self):
+        exc = self._load_payload({"scanners": 123})
+        self.assertIn("scanners must be a list", str(exc))
+
+    def test_load_config_rejects_non_object_parsers(self):
+        exc = self._load_payload({"parsers": []})
+        self.assertIn("parsers must be an object", str(exc))
+
+    def test_load_config_rejects_non_boolean_enable_default_skill_dirs(self):
+        exc = self._load_payload({"enableDefaultSkillDirs": "false"})
+        self.assertIn("enableDefaultSkillDirs must be a boolean", str(exc))
+
+    def test_load_config_rejects_non_list_managed_skill_dirs(self):
+        exc = self._load_payload({"managedSkillDirs": "foo"})
+        self.assertIn("managedSkillDirs must be a list of strings", str(exc))
+
+    def test_load_config_rejects_non_string_managed_skill_dir_entry(self):
+        exc = self._load_payload({"managedSkillDirs": ["/ok", 3]})
+        self.assertIn("managedSkillDirs must be a list of strings", str(exc))
+
+    def test_load_config_rejects_non_object_scanner_entry(self):
+        exc = self._load_payload({"scanners": ["code-scanner"]})
+        self.assertIn("scanners[0] must be an object", str(exc))
+
+    def test_load_config_rejects_scanner_entry_without_name(self):
+        exc = self._load_payload({"scanners": [{"type": "builtin"}]})
+        self.assertIn("scanners[0].name must be a non-empty string", str(exc))
+
+    def test_load_config_rejects_scanner_entry_with_non_string_type(self):
+        exc = self._load_payload({"scanners": [{"name": "code-scanner", "type": 5}]})
+        self.assertIn("scanners[0].type must be a non-empty string", str(exc))
+
+    def test_load_config_rejects_scanner_entry_with_non_string_parser(self):
+        exc = self._load_payload({"scanners": [{"name": "code-scanner", "parser": 5}]})
+        self.assertIn("scanners[0].parser must be a non-empty string", str(exc))
+
+    def test_load_config_rejects_scanner_entry_with_non_string_description(self):
+        exc = self._load_payload(
+            {"scanners": [{"name": "code-scanner", "description": 5}]}
+        )
+        self.assertIn("scanners[0].description must be a string", str(exc))
+
+    def test_load_config_rejects_scanner_entry_with_non_boolean_enabled(self):
+        exc = self._load_payload(
+            {"scanners": [{"name": "code-scanner", "enabled": "false"}]}
+        )
+        self.assertIn("scanners[0].enabled must be a boolean", str(exc))
+
+    def test_load_config_rejects_non_object_parser_entry(self):
+        exc = self._load_payload({"parsers": {"findings-array": "x"}})
+        self.assertIn("parsers.findings-array must be an object", str(exc))
+
+    def test_load_config_rejects_parser_entry_with_non_string_type(self):
+        exc = self._load_payload({"parsers": {"findings-array": {"type": 5}}})
+        self.assertIn(
+            "parsers.findings-array.type must be a non-empty string", str(exc)
+        )
+
+    def test_load_config_accepts_valid_scanner_and_parser_shapes(self):
+        cfg_dir = Path(tempfile.mkdtemp())
+        try:
+            payload = {
+                "enableDefaultSkillDirs": False,
+                "managedSkillDirs": ["/managed/*"],
+                "scanners": [
+                    {
+                        "name": "code-scanner",
+                        "type": "builtin",
+                        "parser": "findings-array",
+                        "description": "built-in",
+                        "enabled": True,
+                    }
+                ],
+                "parsers": {"findings-array": {"type": "findings-array"}},
+            }
+            (cfg_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(config_module, "get_config_dir", return_value=cfg_dir):
+                cfg = load_config()
+            self.assertEqual(cfg["managedSkillDirs"], ["/managed/*"])
+            names = [scanner["name"] for scanner in cfg["scanners"]]
+            self.assertIn("code-scanner", names)
+            self.assertEqual(cfg["parsers"]["findings-array"]["type"], "findings-array")
+        finally:
+            shutil.rmtree(cfg_dir)
+
+    def test_effective_skill_dir_entries_ignores_non_list_managed_dirs(self):
+        config = {"enableDefaultSkillDirs": False, "managedSkillDirs": "foo"}
+        self.assertEqual(effective_skill_dir_entries(config), [])
+        self.assertEqual(managed_skill_dir_entries(config), [])
+
+    def test_remember_skill_dir_replaces_non_list_managed_dirs(self):
+        tmpdir = Path(tempfile.mkdtemp())
+        try:
+            skill = tmpdir / "skills" / "only-one"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: test\n---\n")
+            config = {"enableDefaultSkillDirs": False, "managedSkillDirs": "foo"}
+            with patch.object(
+                config_module, "config_path", return_value=tmpdir / "config.json"
+            ):
+                entry = remember_skill_dir(skill, config)
+            self.assertEqual(entry, str(skill))
+            self.assertEqual(config["managedSkillDirs"], [str(skill)])
+        finally:
+            shutil.rmtree(tmpdir)
 
 
 class TestResolveSkillDirs(unittest.TestCase):

@@ -1671,6 +1671,20 @@ def node_major():
         return 0
 
 
+def npm_probe():
+    """Return (usable, status) for the npm launcher.
+
+    A usable npm exits zero and prints a version to stdout; stderr warnings
+    are allowed. The status keeps the diagnostic text for failed probes.
+    """
+    if not command_exists("npm"):
+        return False, "missing"
+    version = command_output(["npm", "--version"], require_success=True)
+    if version:
+        return True, version
+    return False, command_output(["npm", "--version"]) or "unknown"
+
+
 def _is_root():
     geteuid = getattr(os, "geteuid", None)
     return geteuid is not None and geteuid() == 0
@@ -1738,7 +1752,7 @@ def dependency_precheck(args):
     has_node = command_exists("node")
     major = node_major() if has_node else 0
     node_ok = major >= 22
-    npm_ok = command_exists("npm")
+    npm_ok, npm_status = npm_probe()
     has_openclaw = command_exists("openclaw")
     # A pending Node upgrade or a forced reinstall may repair the launcher.
     require_cli = not args.dry_run and (
@@ -1751,7 +1765,6 @@ def dependency_precheck(args):
         if has_node
         else "missing"
     )
-    npm_status = command_output(["npm", "--version"]) if command_exists("npm") else "missing"
     openclaw_status = (
         command_output(["openclaw", "--version"], require_success=require_cli)
         if has_openclaw
@@ -1784,7 +1797,13 @@ def dependency_precheck(args):
         if node_ok and npm_ok:
             print("  node_npm=ok")
         elif args.no_install_node:
-            issues.append("Node.js v22+ and npm are required, but --no-install-node was passed.")
+            if node_ok and command_exists("npm"):
+                issues.append(
+                    "npm is installed but 'npm --version' failed. "
+                    "Repair npm or rerun without --no-install-node."
+                )
+            else:
+                issues.append("Node.js v22+ and npm are required, but --no-install-node was passed.")
         elif not package_manager:
             issues.append(
                 "Node.js/npm are missing or too old, and no dnf/yum/apt-get "
@@ -1869,12 +1888,10 @@ def ensure_node_and_npm(args):
     else:
         print("  node=missing")
 
-    if command_exists("npm"):
-        print(f"  npm={command_output(['npm', '--version']) or 'unknown'}")
-    else:
-        print("  npm=missing")
+    npm_ok, npm_status = npm_probe()
+    print(f"  npm={npm_status}")
 
-    if node_major() >= 22 and command_exists("npm"):
+    if node_major() >= 22 and npm_ok:
         print("  [OK] Node.js/npm requirement satisfied")
         return
 
@@ -1889,6 +1906,8 @@ def ensure_node_and_npm(args):
 
     if not command_exists("node") or not command_exists("npm"):
         raise SystemExit("Node.js/npm is still missing after package installation.")
+    if not npm_probe()[0]:
+        raise SystemExit("npm is still unusable after package installation: 'npm --version' failed.")
     if node_major() < 22:
         raise SystemExit(f"Node.js v22+ is required, found {command_output(['node', '--version'])}.")
     print("  [OK] Node.js/npm installed")
@@ -1930,7 +1949,9 @@ def ensure_openclaw(args):
         print("  [OK] OpenClaw requirement satisfied")
         return
 
-    if not args.dry_run and not command_exists("npm"):
+    if not args.dry_run and not npm_probe()[0]:
+        if command_exists("npm"):
+            raise SystemExit("npm is required to install OpenClaw, but 'npm --version' failed.")
         raise SystemExit("npm is required to install OpenClaw.")
 
     print("  # installing OpenClaw")

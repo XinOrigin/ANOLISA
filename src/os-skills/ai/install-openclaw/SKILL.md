@@ -121,7 +121,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 
 ## What The Script Does
 
-- Checks for Node.js 22 or later and npm. Installs missing dependencies with `dnf`, `yum`, or `apt-get`. On Debian and Ubuntu, it requests only `npm` if Node.js already meets the version requirement.
+- Checks for Node.js 22 or later and npm. Treats npm as ready only when `npm --version` exits successfully and prints a version to stdout; a broken npm fails precheck with `--no-install-node` and is repaired through the package manager otherwise. Installs missing dependencies with `dnf`, `yum`, or `apt-get`. On Debian and Ubuntu, it requests only `npm` if Node.js already meets the version requirement.
 - Runs dependency precheck before installing or writing config. Configuration-only runs skip local command and installation privilege checks.
 - Runs a model endpoint pre-flight check before writing config or starting Gateway. It uses the official Alibaba Cloud OpenClaw `anthropic-messages` shape and validates the resolved API key, Base URL, and model ID. Pass `--skip-preflight` only when the endpoint is temporarily unreachable and the user accepts deferring validation to Gateway startup.
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.

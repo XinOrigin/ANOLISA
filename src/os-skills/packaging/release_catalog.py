@@ -5,13 +5,12 @@ import argparse
 from pathlib import Path
 import re
 import shutil
-from typing import List
+from typing import List, Optional
 
 
 CATALOG = Path("packaging/released-skills.txt")
 SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 TABLE = re.compile(r"(?m)^[ \t]*\[")
-ADAPTER_SKILL = re.compile(r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#.*)?")
 NAME = re.compile(
     r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#.*)?$"""
 )
@@ -21,7 +20,6 @@ SOURCE = re.compile(
 SKILLS_KEY = re.compile(
     r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
 )
-ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
 ADAPTER_VALUE = re.compile(
     r'(?P<key>framework|name|display_name|adapter_type|trust|dest)[ \t]*=[ \t]*"(?P<value>[^"\\\r\n]+)"'
     r"[ \t]*(?:#.*)?"
@@ -29,6 +27,102 @@ ADAPTER_VALUE = re.compile(
 ADAPTER_DETECT = re.compile(
     r'detect[ \t]*=[ \t]*\{[ \t]*binary[ \t]*=[ \t]*"[\w.-]+"[ \t]*\}[ \t]*(?:#.*)?'
 )
+
+
+def _table_key_path(header: str) -> List[str]:
+    """Return the dotted key path from one TOML table header.
+
+    The release catalog only needs the table namespace, so this small parser
+    accepts bare and quoted key segments without importing a TOML parser.  A
+    malformed header returns an empty path and is handled by the caller as an
+    unrelated table, preserving the existing text-oriented filtering flow.
+    """
+    line = header.split("#", 1)[0].strip()
+    if line.startswith("[[") and line.endswith("]]"):
+        body = line[2:-2]
+    elif line.startswith("[") and line.endswith("]"):
+        body = line[1:-1]
+    else:
+        return []
+    parts = []
+    token = []
+    quote = None
+    escaped = False
+    for character in body:
+        if quote is not None:
+            if escaped:
+                token.append(character)
+                escaped = False
+            elif character == "\\" and quote == '"':
+                escaped = True
+            elif character == quote:
+                quote = None
+            else:
+                token.append(character)
+        elif character in ('"', "'"):
+            quote = character
+        elif character == ".":
+            value = "".join(token).strip()
+            if not value:
+                return []
+            parts.append(value)
+            token = []
+        else:
+            token.append(character)
+    if quote is not None or escaped:
+        return []
+    value = "".join(token).strip()
+    if not value:
+        return []
+    parts.append(value)
+    return parts
+
+
+def _adapter_scope(header: str) -> Optional[str]:
+    """Classify a table only when its root key is the adapter namespace."""
+    path = _table_key_path(header)
+    if not path or path[0] != "adapters":
+        return None
+    is_array = header.lstrip().startswith("[[")
+    if is_array and path == ["adapters"]:
+        return "parent"
+    if is_array and len(path) == 3 and path[2] == "skills":
+        if path[1] in {"openclaw", "hermes"}:
+            return path[1]
+    return "unsupported"
+
+
+def _check_skill_assignment(
+    header: str,
+    contents: str,
+    framework: Optional[str],
+    names: set,
+    seen: set,
+) -> bool:
+    """Validate one adapter skill table and report whether it remains."""
+    path = _table_key_path(header)
+    skill_framework = path[1] if len(path) == 3 else None
+    lines = [
+        line.strip()
+        for line in contents.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    entry_names = NAME.findall(contents)
+    sources = SOURCE.findall(contents)
+    if (
+        skill_framework != framework
+        or len(lines) != 2
+        or len(entry_names) != 1
+        or sources != entry_names
+    ):
+        raise ValueError(f"invalid OS Skills adapter entry in {header}")
+    key = (skill_framework, entry_names[0])
+    if key in seen:
+        raise ValueError(
+            f"duplicate OS Skills adapter entry in {header}: {entry_names[0]}"
+        )
+    seen.add(key)
+    return entry_names[0] in names
 
 
 def read_catalog(source: Path) -> List[Path]:
@@ -77,8 +171,8 @@ def release_manifest(text: str, released: List[Path]) -> str:
             for line in contents.splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         ]
-        skill_table = ADAPTER_SKILL.fullmatch(header)
-        if ADAPTER_TABLE.fullmatch(header):
+        scope = _adapter_scope(header)
+        if scope == "parent":
             values = {}
             for line in lines:
                 field = ADAPTER_VALUE.fullmatch(line)
@@ -95,25 +189,12 @@ def release_manifest(text: str, released: List[Path]) -> str:
                 raise ValueError(
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
-        elif skill_table:
-            entry_names = NAME.findall(contents)
-            sources = SOURCE.findall(contents)
-            if (
-                skill_table[1] != framework
-                or len(lines) != 2
-                or len(entry_names) != 1
-                or sources != entry_names
+        elif scope in {"openclaw", "hermes"}:
+            if not _check_skill_assignment(
+                header, contents, framework, names, seen
             ):
-                raise ValueError(f"invalid OS Skills adapter entry in {header}")
-            key = (skill_table[1], entry_names[0])
-            if key in seen:
-                raise ValueError(
-                    f"duplicate OS Skills adapter entry in {header}: {entry_names[0]}"
-                )
-            seen.add(key)
-            if entry_names[0] not in names:
                 continue
-        elif "adapters" in header or SKILLS_KEY.search(contents):
+        elif scope == "unsupported":
             raise ValueError(f"unsupported OS Skills adapter declaration in {header}")
         output.append(section)
     return "".join(output)

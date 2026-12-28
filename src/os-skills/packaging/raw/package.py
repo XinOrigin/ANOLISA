@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import tomllib
 import uuid
+from typing import Dict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -39,15 +40,45 @@ def decode_git_path(raw: bytes) -> str:
         raise ValueError(f"git path is not valid UTF-8: {raw!r}") from error
 
 
+def _component_table(manifest: Dict[str, object]) -> Dict[str, object]:
+    """Require one component even when [[component]] has just one entry."""
+    if "component" not in manifest:
+        raise ValueError("component.toml: missing required [component] table")
+    component = manifest["component"]
+    if not isinstance(component, dict):
+        kind = "an array" if isinstance(component, list) else "a scalar"
+        raise ValueError(
+            f"component.toml: component must be a single table, got {kind}"
+        )
+    return component
+
+
+def _identity_field(component: Dict[str, object], field: str) -> str:
+    """Identify the missing or mistyped field without echoing its value."""
+    if field not in component:
+        raise ValueError(f"component.toml: missing component.{field}")
+    value = component[field]
+    if not isinstance(value, str):
+        raise ValueError(f"component.toml: component.{field} must be a string")
+    return value
+
+
+def _check_release_identity(manifest: Dict[str, object], version: str) -> None:
+    """Check both field types before comparing the requested release."""
+    component = _component_table(manifest)
+    name = _identity_field(component, "name")
+    declared_version = _identity_field(component, "version")
+    if name != "os-skills" or declared_version != version:
+        raise ValueError("component.toml identity does not match the requested release")
+
+
 def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> Path:
     released = read_catalog(source)
     check_payload(source, released)
     source_contract = release_manifest(
         (source / "component.toml").read_text(encoding="utf-8"), released
     )
-    manifest = tomllib.loads(source_contract)
-    if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
-        raise ValueError("component.toml identity does not match the requested release")
+    _check_release_identity(tomllib.loads(source_contract), version)
     old_adapter = 'trust = "first-party"\ndest = "{datadir}/skills"'
     new_adapter = (
         'trust = "first-party"\nsource = ".anolisa"\n'
